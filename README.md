@@ -84,7 +84,7 @@ failure, for a `StopWhenUnneeded=` dependency left without a user, and for a
 that something restarts does not last, and a start of a `Restart=always`
 unit can report failure and be active seconds later. A unit
 order may act on any unit except Idunn's own (`idunn-*`) and the minds' own
-(`mind-self@*`, `mind-persona@*`, `mind-face@*`), and the units that end or take the host
+(`mind-self@*`, `mind-persona@*`, `mind-face@*`, `mind-mod@*`, `mind-fence.*`), and the units that end or take the host
 (`systemd-suspend`, `systemd-hibernate`, `systemd-hybrid-sleep`,
 `systemd-suspend-then-hibernate`, `rescue`, `emergency`). That set is compiled
 into the binary and read from no configuration. An order is refused, recorded
