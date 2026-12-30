@@ -40,6 +40,7 @@ use cultcache_rs::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::brake::{login_grammar_ok, user_uid};
 use crate::control_plane::{
     command_state, commit_deployment_command, decode_record, default_state_store, now_millis,
     path_value, require_id, require_selector, string_value, typed_envelope,
@@ -1574,39 +1575,6 @@ fn load_binding(path: &Path) -> Result<StewardBinding> {
     );
     let text = std::fs::read_to_string(path).context("reading the steward binding")?;
     StewardBinding::parse(&text)
-}
-
-/// A login name Idunn will resolve: the one grammar for every binding that names
-/// a user.
-pub(crate) fn login_grammar_ok(user: &str) -> bool {
-    !user.is_empty()
-        && user.len() <= 32
-        && user.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
-        && !user.starts_with(|first: char| first.is_ascii_digit() || first == '-')
-}
-
-pub(crate) fn user_uid(name: &str) -> Result<u32> {
-    let name = std::ffi::CString::new(name)?;
-    // SAFETY: `passwd` is plain data and getpwnam_r fills it, with strings in
-    // `buffer`, which outlives every read of them below (none are read).
-    let (status, found, uid) = unsafe {
-        let mut passwd: libc::passwd = std::mem::zeroed();
-        let mut buffer = vec![0 as libc::c_char; 4096];
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let status = libc::getpwnam_r(
-            name.as_ptr(),
-            &mut passwd,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        );
-        (status, !result.is_null(), passwd.pw_uid)
-    };
-    ensure!(status == 0 && found, "the steward user is unknown");
-    ensure!(uid != 0, "the steward user resolves to root");
-    Ok(uid)
 }
 
 // ------------------------------------------------------------------ serve --
@@ -3991,7 +3959,7 @@ mod tests {
     fn real_host_unit_set() {
         for name in [
             "bifrost", "forgejo", "forgejo-eureka", "nginx", "matrix-synapse", "redis-server",
-            "huginn", "huginn@void", "mind-heartbeat", "heimdall", "ssh", "docker", "containerd",
+            "huginn@eureka", "huginn@void", "mind-heartbeat", "heimdall", "ssh", "docker", "containerd",
             "postgresql@16-main", "claude-connector", "persona-matrix-mouth", "voidbot",
             "wg-quick@wg-gamecult", "cron", "apt-daily",
         ] {

@@ -180,7 +180,7 @@ fn deployment_brake_status(options: &BTreeMap<String, String>) -> Result<()> {
     // A steward's store is owned by the steward: the operator names that user
     // to read it, and the owner check is the same one Idunn makes.
     let owner = match options.get("owner-user") {
-        Some(user) => crate::steward_orders::user_uid(user)?,
+        Some(user) => crate::brake::user_uid(user)?,
         None => process_uid(),
     };
     let stop = read_stop(&path(options, "store")?, required(options, "runtime-id")?, owner);

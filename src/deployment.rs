@@ -1447,7 +1447,7 @@ impl OperatorBinding {
         if let Some(steward) = &self.brakes.steward {
             require_absolute_path(&steward.store, "steward deployment brake")?;
             ensure!(
-                crate::steward_orders::login_grammar_ok(&steward.user) && steward.user != "root",
+                crate::brake::login_grammar_ok(&steward.user) && steward.user != "root",
                 "steward brake user is invalid or root"
             );
             ensure!(
