@@ -65,7 +65,7 @@ const UNIT_SUFFIXES: [&str; 5] = [".service", ".socket", ".timer", ".path", ".mo
 /// case-sensitive, so the fold only widens the refusal).
 fn is_refused_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["idunn-", "mind-self@", "mind-persona@"]
+    ["idunn-", "mind-self@", "mind-persona@", "mind-face@"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
@@ -2323,6 +2323,8 @@ mod tests {
             "mind-selfx@a.service",
             "mind-persona.service",
             "mind-personal@a.service",
+            "mind-face.service",
+            "mind-facex@a.service",
         ];
         for verb in all_verbs() {
             for unit in units {
@@ -2366,13 +2368,16 @@ mod tests {
             "idunn-x@y.service",
             "mind-self@eureka.service",
             "mind-persona@void.service",
+            "mind-face@eureka.service",
             "mind-self@.service",
+            "mind-face@.service",
             "mind-persona@a@b.service",
             // Case folds: a lookalike is still refused, never run.
             "IDUNN-yggdrasil.service",
             "Idunn-Orders.service",
             "MIND-SELF@eureka.service",
             "Mind-Persona@Void.service",
+            "Mind-Face@Eureka.service",
         ];
         for verb in all_verbs() {
             for unit in direct {
