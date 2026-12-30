@@ -266,7 +266,7 @@ executable_members = ["bin/daemon"]
 ```
 
 ```toml
-# binding fragment — members connect to the member endpoint, which Idunn
+# binding fragment â€” members connect to the member endpoint, which Idunn
 # forwards to the private port derived from the candidate: member
 # private_port_start + (candidate port - route private_port_start)
 [route]
