@@ -9,9 +9,11 @@ stop of invariant 3 and the signed per-deploy release is gone. `src/brake.rs`
 reads and writes it; `idunn-provision deployment-brake-engage|clear|status`
 take only `--store`, `--runtime-id` and `--reason`; the writer's login name and
 the verb's clock are recorded; an absent or clear store admits. The
-transaction stamps `deployment_admitted_at_unix_millis` (record v6). Still
-planned: the typed authority provenance on the transaction (invariant 2), and a
-steward-scoped store.
+transaction stamps `deployment_admitted_at_unix_millis` (record v6). The
+steward-scoped store is also live in `src/brake.rs` (`read_stops` reads
+`brakes.steward` owned by the steward's non-root uid and records
+`proven_writer`). Still planned: the typed authority provenance on the
+transaction (invariant 2).
 
 ## Why
 
