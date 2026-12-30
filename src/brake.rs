@@ -116,7 +116,7 @@ impl DeploymentStop {
 /// What one store says about a runtime's deployments.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// No store, or an empty one: nothing halts.
+    /// No store file in an existing directory: nothing halts.
     Absent,
     Clear(DeploymentStop),
     Engaged(DeploymentStop),
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_and_empty_stores_admit_a_clear_one_admits_an_engaged_one_does_not() -> Result<()> {
+    fn absent_and_clear_stores_admit_an_engaged_one_does_not() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("stop.cc");
         let me = process_uid();
