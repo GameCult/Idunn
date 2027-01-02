@@ -5263,13 +5263,15 @@ fn validate_route_bindings(bindings: &BTreeMap<String, LoadedBinding>) -> Result
     validate_route_binding_set(&routes)
 }
 
+type RouteEndpoints = (
+    Vec<(std::net::IpAddr, u16)>,
+    std::net::IpAddr,
+    Vec<(u16, u16)>,
+    Vec<String>,
+);
+
 fn validate_route_binding_set(routes: &[(&str, &RouteBinding)]) -> Result<()> {
-    let route_endpoints = |route: &RouteBinding| -> Result<(
-        Vec<(std::net::IpAddr, u16)>,
-        std::net::IpAddr,
-        Vec<(u16, u16)>,
-        Vec<String>,
-    )> {
+    let route_endpoints = |route: &RouteBinding| -> Result<RouteEndpoints> {
         let mut stables = vec![route.stable_socket()?];
         if let Some(member_stable) = route.member_stable_socket()? {
             stables.push(member_stable);
@@ -5331,7 +5333,7 @@ fn validate_route_binding_set(routes: &[(&str, &RouteBinding)]) -> Result<()> {
                     stable.1
                 );
             }
-            if route.private_host == other.private_host {
+            if private_host == other_private_host {
                 for &(start, end) in &ranges {
                     for &(other_start, other_end) in &other_ranges {
                         ensure!(
@@ -6760,7 +6762,11 @@ impl Engine {
         }
         for stored in &snapshot.transactions {
             let tx = &stored.value;
-            if tx.is_terminal() || tx.expected_publication_sha256.is_none() {
+            if tx.is_terminal() {
+                continue;
+            }
+            let is_continuity = tx.command_kind == CommandKind::Continuity;
+            if !is_continuity && tx.expected_publication_sha256.is_none() {
                 continue;
             }
             let (Some(expected), Some(plan)) = (&tx.expected, &tx.plan) else {
@@ -6775,7 +6781,7 @@ impl Engine {
                         .is_some()
                         .then_some(tx.activation.as_ref())
                         .flatten();
-                    let lease = tx.leasing.as_ref().and_then(LeasingEvidence::issued_lease);
+                    let lease = tx.leasing.as_ref().and_then(LeasingEvidence::lease);
                     entries.push((expected, idx, activation, lease));
                 }
                 Err(error) => eprintln!(
@@ -6793,7 +6799,10 @@ impl Engine {
                 lease,
             })
             .collect();
-        topology.write_rebuilt_snapshot(&incarnations)?;
+        if let Err(error) = topology.write_rebuilt_snapshot(&incarnations) {
+            let _ = std::fs::rename(&quarantined, topology.projection_store_path());
+            return Err(error);
+        }
         eprintln!(
             "Idunn quarantined corrupt topology store to {} and rebuilt {} incarnation(s) from control.cc",
             quarantined.display(),
@@ -7029,6 +7038,11 @@ impl Engine {
     /// fault and is returned; anything one transaction or one admitted
     /// generation does wrong is logged against it and never stops the others.
     fn run_scheduler_tick(&self) -> Result<bool> {
+        if let Ok(snapshot) = ControlSnapshot::read(&self.options.state_store)
+            && let Err(error) = self.rebuild_topology_if_corrupt(&snapshot)
+        {
+            eprintln!("Idunn topology rebuild on tick deferred: {error:#}");
+        }
         if self.retire_one_terminal_transaction()? {
             return Ok(true);
         }

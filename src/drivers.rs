@@ -4928,8 +4928,9 @@ impl CultCacheTopologyDriver {
 
     /// Write a fresh `topology.cc` projection from authoritative `control.cc`
     /// incarnations after quarantining a corrupt store. Later entries overwrite
-    /// earlier ones under the same `(type, key)` so a live continuity activation
-    /// supersedes the admitted generation's activation on the same key.
+    /// earlier ones under the same `incarnation_key` so a live continuity
+    /// transaction cleanly supersedes the admitted generation (clearing stale
+    /// activation/lease records when the superseding entry has `None`).
     pub fn write_rebuilt_snapshot(
         &self,
         incarnations: &[RebuiltTopologyIncarnation<'_>],
@@ -4961,7 +4962,12 @@ impl CultCacheTopologyDriver {
                         schema_id: Some(IDUNN_PROCESS_WRITE_LEASE_SCHEMA.into()),
                     };
                     by_id.insert((lease_env.r#type.clone(), lease_env.key.clone()), lease_env);
+                } else {
+                    by_id.remove(&(IdunnProcessWriteLeaseRecord::TYPE.to_owned(), key.clone()));
                 }
+            } else {
+                by_id.remove(&(IdunnRuntimeActivationRecord::TYPE.to_owned(), key.clone()));
+                by_id.remove(&(IdunnProcessWriteLeaseRecord::TYPE.to_owned(), key.clone()));
             }
         }
         let entries: Vec<CultCacheEnvelope> = by_id.into_values().collect();
@@ -4977,6 +4983,10 @@ impl CultCacheTopologyDriver {
                 Err(LockContended { store: "topology projection" }.into())
             }
         }
+    }
+
+    pub fn projection_store_path(&self) -> &Path {
+        &self.projection_store
     }
 
     /// Apply one whole-snapshot mutation with compare-and-swap. `mutate`

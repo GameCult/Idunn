@@ -112,15 +112,22 @@ const HOST_NAMES: [&str; 21] = [
     "nftables.service",
 ];
 
-/// Critical system targets that reboot, halt, drop into recovery, or anchor
-/// core boot/network synchronization: refused if referenced or triggered.
-const CRITICAL_TARGETS: [&str; 14] = [
+/// Destructive power/recovery targets: refused both when directly named/triggered
+/// and when pulled in via `Requires=`/`Wants=`/`Conflicts=`/`PartOf=`/`BindsTo=`.
+const DESTRUCTIVE_TARGETS: [&str; 6] = [
     "reboot.target",
     "poweroff.target",
     "halt.target",
     "kexec.target",
     "rescue.target",
     "emergency.target",
+];
+
+/// Standard boot/network/shutdown synchronization targets: refused when directly
+/// ordered or triggered, but permitted as ordinary `DefaultDependencies=yes`
+/// dependency edges (`Requires=sysinit.target`, `Conflicts=shutdown.target`, etc.)
+/// on normal triggered services.
+const BOOT_SYNC_TARGETS: [&str; 8] = [
     "shutdown.target",
     "sysinit.target",
     "multi-user.target",
@@ -131,13 +138,11 @@ const CRITICAL_TARGETS: [&str; 14] = [
     "default.target",
 ];
 
-fn is_host_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn is_host_service_or_destructive(lower: &str) -> bool {
     if HOST_NAMES.iter().any(|host| lower == *host)
-        || CRITICAL_TARGETS.iter().any(|target| lower == *target)
+        || DESTRUCTIVE_TARGETS.iter().any(|target| lower == *target)
         || lower.starts_with("wg-quick@")
         || lower.starts_with("user-runtime-dir@")
-        || lower.ends_with(".mount")
     {
         return true;
     }
@@ -149,6 +154,21 @@ fn is_host_name(name: &str) -> bool {
             .strip_prefix(stem)
             .is_some_and(|rest| rest == ".socket" || rest.starts_with('@'))
     })
+}
+
+fn is_host_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_host_service_or_destructive(&lower)
+        || BOOT_SYNC_TARGETS.iter().any(|target| lower == *target)
+        || lower.ends_with(".mount")
+}
+
+/// Dependency-edge check for triggered units (`Requires`/`Wants`/`Conflicts`/
+/// `PartOf`/`BindsTo`): refuses host services and destructive power/recovery
+/// targets without rejecting standard `DefaultDependencies=yes` edges to
+/// `sysinit.target`, `shutdown.target`, `network-online.target`, or `*.mount`.
+fn is_refused_dep(name: &str) -> bool {
+    is_host_service_or_destructive(&name.to_ascii_lowercase())
 }
 
 // ---------------------------------------------------------------- grammar --
@@ -909,7 +929,7 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
             if is_refused_name(dep) {
                 return Ok(Some(refused(dep, Via::Alias)));
             }
-            if is_host_name(dep) {
+            if is_refused_dep(dep) {
                 return Ok(Some(refused(dep, Via::Host)));
             }
         }
@@ -4397,14 +4417,9 @@ mod tests {
             "user-runtime-dir@105.service",
             "user-runtime-dir@978.service",
         ] {
-            assert_eq!(host_refusal(Verb::Start, unit), None, "{unit}");
-            assert!(
-                matches!(
-                    host_refusal(Verb::Stop, unit),
-                    Some(Refused::AlwaysRefused { via: Via::Bound, .. })
-                ),
-                "{unit}"
-            );
+            for verb in all_verbs() {
+                assert_eq!(host_refusal(verb, unit), Some(refused(unit, Via::Host)), "{verb:?} {unit}");
+            }
         }
         let listing = Command::new("systemctl")
             .args(["list-units", "--all", "--plain", "--no-legend", "--no-pager", "--full"])
@@ -4537,7 +4552,7 @@ mod tests {
             let _ = client.write_all(&100u32.to_be_bytes());
             for _ in 0..20 {
                 thread::sleep(Duration::from_millis(60));
-                if client.write_all(&[b'x']).is_err() {
+                if client.write_all(b"x").is_err() {
                     break;
                 }
             }
