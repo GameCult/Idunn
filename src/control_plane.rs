@@ -29156,7 +29156,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             routed
                 .world
                 .engine
-                .history_for_decision()?
+                .history_for_decision()
                 .iter()
                 .flatten()
                 .any(|tx| tx.transaction_id == stateful_deploy.transaction_id),
