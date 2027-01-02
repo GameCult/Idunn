@@ -330,13 +330,25 @@ fn unobservable(host: &str, reason: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-/// One attached host: the session that authenticated as it and the nonce
-/// its messages carry. A host that connects again replaces this wholesale.
+/// One attached host: the session that proved live key possession by signing
+/// the fresh server Welcome nonce. A host that finishes a new handshake
+/// replaces this wholesale.
 struct AttachedHost {
     session: CultNetRudpServerSessionContext,
     nonce: Vec<u8>,
     next_sequence: u64,
     reports: VecDeque<(u64, HostActuatorReport)>,
+}
+
+/// One unverified connection awaiting a signed `Welcomed` reply over its fresh
+/// challenge nonce. Kept separate from `attached` so a replayed `Hello` can
+/// never evict a live host session.
+struct PendingHost {
+    host: String,
+    platform: String,
+    actuator_version: String,
+    session: CultNetRudpServerSessionContext,
+    nonce: Vec<u8>,
 }
 
 /// The Idunn-side listener for host actuators. Owns the socket and the
@@ -345,6 +357,7 @@ struct AttachedHost {
 pub struct HostActuatorHub {
     hub: CultNetRudpServerHub,
     attached: BTreeMap<String, AttachedHost>,
+    pending: BTreeMap<(SocketAddr, u64), PendingHost>,
 }
 
 impl HostActuatorHub {
@@ -366,6 +379,7 @@ impl HostActuatorHub {
         Ok(Self {
             hub: CultNetRudpServerHub::new(options)?,
             attached: BTreeMap::new(),
+            pending: BTreeMap::new(),
         })
     }
 
@@ -427,6 +441,8 @@ impl HostActuatorHub {
     }
 
     fn detach_session(&mut self, session: &CultNetRudpServerSessionContext, why: &str) {
+        self.pending
+            .remove(&(session.remote_addr, session.session_generation));
         let hosts: Vec<String> = self
             .attached
             .iter()
@@ -469,21 +485,15 @@ impl HostActuatorHub {
             HostActuatorEnvelope::request(&host, &nonce, 1, &HostActuatorRequest::Welcome, signer)?;
         self.hub
             .send(&session, HOST_ACTUATOR_CHANNEL, welcome.encode()?)?;
-        if let Some(previous) = self.attached.insert(
-            host.clone(),
-            AttachedHost {
+        self.pending.insert(
+            (session.remote_addr, session.session_generation),
+            PendingHost {
+                host,
+                platform,
+                actuator_version,
                 session,
                 nonce,
-                next_sequence: 2,
-                reports: VecDeque::new(),
             },
-        ) {
-            let _ = self
-                .hub
-                .disconnect(&previous.session, b"replaced by a newer session".to_vec());
-        }
-        eprintln!(
-            "Idunn host actuator {host} attached ({platform}, idunn-host {actuator_version})"
         );
         Ok(())
     }
@@ -496,6 +506,49 @@ impl HostActuatorHub {
     ) -> Result<()> {
         let envelope = HostActuatorEnvelope::decode(payload)?;
         let host = envelope.host.clone();
+        let key = (session.remote_addr, session.session_generation);
+        if self.pending.contains_key(&key) {
+            let pending = self.pending.get(&key).expect("checked pending key");
+            ensure!(
+                envelope.host == pending.host,
+                "Welcome reply names another host than Hello"
+            );
+            ensure!(
+                envelope.session_nonce == pending.nonce,
+                "Welcome reply carries another session's nonce"
+            );
+            ensure!(
+                envelope.sequence == 1,
+                "sequence 1 must be the Welcome acknowledgement"
+            );
+            let anchor = anchors
+                .get(&host)
+                .with_context(|| format!("no workload binding names host {host:?}"))?;
+            let report = envelope.open_report(&host, anchor)?;
+            ensure!(
+                matches!(report, HostActuatorReport::Welcomed),
+                "sequence 1 must be the Welcome acknowledgement"
+            );
+            let pending = self.pending.remove(&key).expect("verified pending host");
+            if let Some(previous) = self.attached.insert(
+                host.clone(),
+                AttachedHost {
+                    session: pending.session,
+                    nonce: pending.nonce,
+                    next_sequence: 2,
+                    reports: VecDeque::new(),
+                },
+            ) {
+                let _ = self
+                    .hub
+                    .disconnect(&previous.session, b"replaced by a newer session".to_vec());
+            }
+            eprintln!(
+                "Idunn host actuator {host} attached ({}, idunn-host {})",
+                pending.platform, pending.actuator_version
+            );
+            return Ok(());
+        }
         let attached = self
             .attached
             .get_mut(&host)
@@ -513,13 +566,10 @@ impl HostActuatorHub {
             .get(&host)
             .with_context(|| format!("no workload binding names host {host:?}"))?;
         let report = envelope.open_report(&host, anchor)?;
-        if envelope.sequence == 1 {
-            ensure!(
-                matches!(report, HostActuatorReport::Welcomed),
-                "sequence 1 must be the Welcome acknowledgement"
-            );
-            return Ok(());
-        }
+        ensure!(
+            envelope.sequence != 1,
+            "duplicate Welcome acknowledgement on an attached session"
+        );
         attached.reports.push_back((envelope.sequence, report));
         Ok(())
     }
@@ -1119,7 +1169,7 @@ mod tests {
         )?;
         client.connect(hello.encode()?)?;
 
-        // Pump both ends until the Welcome arrives.
+        // Pump both ends until Welcome arrives, Welcomed is sent, and the hub promotes the session.
         let mut nonce = None;
         for _ in 0..200 {
             hub.service(&anchors, &idunn)?;
@@ -1138,7 +1188,7 @@ mod tests {
                 )?;
                 client.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
             }
-            if nonce.is_some() {
+            if nonce.is_some() && hub.is_attached("raven") {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
@@ -1212,6 +1262,150 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    /// Replaying a captured Hello must not evict an attached host session until
+    /// the peer proves possession of the host key by signing the fresh Welcome nonce.
+    #[test]
+    fn a_replayed_hello_cannot_evict_an_attached_host_session() -> Result<()> {
+        let (_temp, idunn, host) = identities()?;
+        let mut hub = HostActuatorHub::bind("127.0.0.1:0".parse()?)?;
+        let hub_addr = hub.local_addr()?;
+        let anchors: BTreeMap<String, ServiceIdentityTrustAnchor> =
+            [("raven".to_string(), host.trust_anchor()?)].into();
+        let hello_bytes = HostActuatorEnvelope::report(
+            "raven",
+            &[],
+            0,
+            &HostActuatorReport::Hello {
+                platform: "test".into(),
+                actuator_version: "0".into(),
+            },
+            &host,
+        )?
+        .encode()?;
+
+        let make_client = |name: &str| -> Result<cultnet_rs::CultNetRudpSocketTransportConnection> {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            socket.set_nonblocking(true)?;
+            cultnet_rs::CultNetRudpSocketTransportConnection::new(
+                cultnet_rs::CultNetRudpSocketTransportOptions::client(
+                    name,
+                    socket,
+                    hub_addr,
+                    HOST_ACTUATOR_CONNECTION_ID,
+                ),
+            )
+        };
+
+        let mut legitimate = make_client("legitimate")?;
+        legitimate.connect(hello_bytes.clone())?;
+        let mut legitimate_nonce = None;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            legitimate.poll_resends()?;
+            while let Some(frame) = legitimate.receive_once()? {
+                let envelope = HostActuatorEnvelope::decode(&frame.payload)?;
+                let request = envelope.open_request("raven", &idunn.trust_anchor()?)?;
+                assert_eq!(request, HostActuatorRequest::Welcome);
+                legitimate_nonce = Some(envelope.session_nonce.clone());
+                let ack = HostActuatorEnvelope::report(
+                    "raven",
+                    &envelope.session_nonce,
+                    envelope.sequence,
+                    &HostActuatorReport::Welcomed,
+                    &host,
+                )?;
+                legitimate.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
+            }
+            if legitimate_nonce.is_some() && hub.is_attached("raven") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let legitimate_nonce = legitimate_nonce.expect("legitimate welcome");
+        assert!(hub.is_attached("raven"));
+
+        // Replay the exact captured Hello bytes without completing the challenge.
+        let mut replay = make_client("replay")?;
+        replay.connect(hello_bytes)?;
+        let mut saw_challenge = false;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            replay.poll_resends()?;
+            while let Some(frame) = replay.receive_once()? {
+                let envelope = HostActuatorEnvelope::decode(&frame.payload)?;
+                assert_ne!(envelope.session_nonce, legitimate_nonce);
+                // Replaying the legitimate session's signed Welcomed (wrong nonce) must fail.
+                let wrong_ack = HostActuatorEnvelope::report(
+                    "raven",
+                    &legitimate_nonce,
+                    1,
+                    &HostActuatorReport::Welcomed,
+                    &host,
+                )?;
+                replay.send(HOST_ACTUATOR_CHANNEL, wrong_ack.encode()?)?;
+                saw_challenge = true;
+            }
+            if saw_challenge {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_challenge, "replay should receive a fresh challenge");
+        for _ in 0..10 {
+            hub.service(&anchors, &idunn)?;
+            replay.poll_resends()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // The legitimate session must still be attached and able to answer requests.
+        let idunn_anchor = idunn.trust_anchor()?;
+        let answerer = thread::spawn(move || -> Result<()> {
+            for _ in 0..500 {
+                legitimate.poll_resends()?;
+                if let Some(frame) = legitimate.receive_once()? {
+                    let envelope = HostActuatorEnvelope::decode(&frame.payload)?;
+                    let _ = envelope.open_request("raven", &idunn_anchor)?;
+                    assert_eq!(envelope.session_nonce, legitimate_nonce);
+                    let answer = HostActuatorEnvelope::report(
+                        "raven",
+                        &legitimate_nonce,
+                        envelope.sequence,
+                        &HostActuatorReport::Probed { running: true },
+                        &host,
+                    )?;
+                    legitimate.send(HOST_ACTUATOR_CHANNEL, answer.encode()?)?;
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            bail!("legitimate session was evicted by replayed Hello")
+        });
+        let probe = HostActuatorRequest::Probe {
+            prior: HostWorkloadObservation {
+                host: "raven".into(),
+                actuator_identity_id: String::new(),
+                process_id: 0,
+                process_creation_time: 0,
+                session_id: 0,
+                user_sid: String::new(),
+                executable: String::new(),
+                executable_sha256: String::new(),
+                command_line_sha256: String::new(),
+                environment_names: Vec::new(),
+                environment_contract_sha256: String::new(),
+                runtime_bundle: String::new(),
+                runtime_instance_id: String::new(),
+                activation_signer_identity_id: String::new(),
+                activation_signer_public_key: Vec::new(),
+                exit_code: None,
+            },
+        };
+        let report = hub.request("raven", &probe, Duration::from_secs(5), &anchors, &idunn)?;
+        assert_eq!(report, HostActuatorReport::Probed { running: true });
+        answerer.join().expect("answerer thread")?;
         Ok(())
     }
 }
