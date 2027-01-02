@@ -29371,22 +29371,28 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 .find(|c| c.value.command_id == cand_tx.command_id)
                 .expect("command present");
             let mut next_cmd = stored_cmd.value.clone();
+            next_cmd.command_id = format!("continuity-{}", stored_cmd.value.command_id);
             next_cmd.kind = CommandKind::Continuity;
             let cmd_env = command_envelope(&next_cmd, next_cmd.requested_at_unix_millis)?;
+            let store_handle = SingleFileMessagePackBackingStore::new(&cont_lease.world.state_store);
             ensure!(
-                SingleFileMessagePackBackingStore::new(&cont_lease.world.state_store)
-                    .compare_exchange(
-                        &[CultCacheExpectedEnvelope {
-                            r#type: DeploymentCommand::TYPE.into(),
-                            key: stored_cmd.value.command_id.clone(),
-                            current: Some(stored_cmd.envelope.clone()),
-                        }],
-                        std::slice::from_ref(&cmd_env),
-                    )?,
-                "failed to update command kind to Continuity"
+                store_handle.delete_batch_if_unchanged(std::slice::from_ref(&stored_cmd.envelope))?,
+                "failed to retire deploy command envelope"
+            );
+            ensure!(
+                store_handle.compare_exchange(
+                    &[CultCacheExpectedEnvelope {
+                        r#type: DeploymentCommand::TYPE.into(),
+                        key: next_cmd.command_id.clone(),
+                        current: None,
+                    }],
+                    std::slice::from_ref(&cmd_env),
+                )?,
+                "failed to insert continuity command envelope"
             );
             let stored = resident_id(&cont_lease.world, &cand_tx.transaction_id)?;
             let mut next = stored.value.clone();
+            next.command_id = next_cmd.command_id.clone();
             next.command_kind = CommandKind::Continuity;
             next.lifecycle_authorized_at_unix_millis = Some(next.updated_at_unix_millis);
             next.deployment_admitted_at_unix_millis = None;
