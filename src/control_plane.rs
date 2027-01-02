@@ -24359,8 +24359,10 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 Ok(meters.route_survivals.last().copied().unwrap_or(0))
             };
 
-            // (i) A post-fence abort withdraws the candidate's membership.
+            // (i) A post-fence abort past Routing withdraws the candidate's membership.
             let aborting = routed_world(Odin::Unreachable, 1, DeploymentPhase::Fencing, false)?;
+            aborting.stub.set_state("active");
+            aborting.run_to_routing()?;
             aborting.ledger(full)?;
             let before = newest(&aborting.world)?;
             aborting
@@ -26103,7 +26105,14 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 .world
                 .engine
                 .begin_post_fencing_abort(&resident(&routed.world)?, anyhow!("{error}"))?;
-            routed.resume()?;
+            if routed
+                .transaction()?
+                .post_fencing_abort
+                .as_ref()
+                .is_some_and(|abort| abort.route_restoration == CleanupEvidence::Pending)
+            {
+                routed.resume()?;
+            }
             let tx = routed.transaction()?;
             let aborting = tx.post_fencing_abort.context("no abort")?;
             let expected_route = if tx.phase >= DeploymentPhase::Routing {
@@ -26396,9 +26405,17 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                     &resident(&routed.world)?,
                     anyhow!("the AwaitingReady phase passed its deadline"),
                 )?;
-                // Route restoration; then each case takes the abort one real
-                // step, or one input, away from the lift's predicate.
-                routed.resume()?;
+                // Route restoration (only owed once Routing started); then each
+                // case takes the abort one real step, or one input, away from
+                // the lift's predicate.
+                if routed
+                    .transaction()?
+                    .post_fencing_abort
+                    .as_ref()
+                    .is_some_and(|abort| abort.route_restoration == CleanupEvidence::Pending)
+                {
+                    routed.resume()?;
+                }
                 match case {
                     Case::CandidateNotRunning => routed.workload.bury(),
                     Case::LeaseWithdrawn | Case::CandidateCleaned => routed.resume()?,
