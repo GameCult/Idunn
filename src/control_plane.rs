@@ -28195,55 +28195,39 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
     fn poll_submitted_command_reads_archived_terminal_outcomes() -> Result<()> {
         let world = EngineFixture::new()?;
         let store = &world.state_store;
-        let tx = terminal_transaction("odin")?;
-        let cmd = DeploymentCommand {
-            schema_version: DEPLOYMENT_COMMAND_SCHEMA.into(),
-            command_id: tx.command_id.clone(),
-            kind: tx.command_kind,
-            selector: "odin".into(),
-            requested_by: "operator".into(),
-            requested_at_unix_millis: tx.created_at_unix_millis,
-        };
-        let tx_env = transaction_envelope(&tx, tx.updated_at_unix_millis)?;
-        let cmd_env = command_envelope(&cmd, cmd.requested_at_unix_millis)?;
-        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(cmd_env)?;
-        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(tx_env.clone())?;
-        archive_terminal_transaction(store, &tx_env)?;
-        assert_eq!(poll_submitted_command(store, &cmd.command_id)?, Some(1));
-
-        let failed_cmd = DeploymentCommand {
-            schema_version: DEPLOYMENT_COMMAND_SCHEMA.into(),
-            command_id: "up-archived-fail".into(),
-            kind: CommandKind::Deploy,
-            selector: "service".into(),
-            requested_by: "operator".into(),
-            requested_at_unix_millis: 120,
-        };
-        let mut failed_tx =
-            DeploymentTransaction::new(&failed_cmd, "service".into(), 0, None, 120)?;
-        failed_tx.pre_fencing_abort = Some(PreFencingAbort {
-            error: "boom".into(),
-            candidate_cleanup: CleanupEvidence::Skipped,
-            topology_reconciliation: CleanupEvidence::Skipped,
-            source_cleanup: CleanupEvidence::Complete,
-        });
-        failed_tx.last_error = Some("boom".into());
-        failed_tx.enter_phase(DeploymentPhase::Complete, 130);
-        failed_tx.completion = Some(TransactionCompletion::FailedBeforeFencing {
-            error: "boom".into(),
-        });
-        let failed_tx_env = transaction_envelope(&failed_tx, 130)?;
-        let failed_cmd_env = command_envelope(&failed_cmd, 120)?;
+        // terminal_transaction_with_command produces an archived FailedBeforeFencing command.
+        let (failed_tx, failed_cmd) = terminal_transaction_with_command("odin")?;
+        let failed_tx_env = transaction_envelope(&failed_tx, failed_tx.updated_at_unix_millis)?;
+        let failed_cmd_env = command_envelope(&failed_cmd, failed_cmd.requested_at_unix_millis)?;
         SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(failed_cmd_env)?;
         SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(failed_tx_env.clone())?;
         archive_terminal_transaction(store, &failed_tx_env)?;
         let err = poll_submitted_command(store, &failed_cmd.command_id).unwrap_err();
-        assert!(format!("{err:#}").contains("deployment failed: boom"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("deployment failed: sealed source vanished"),
+            "{err:#}"
+        );
 
         let missing = poll_submitted_command(store, "up-never-existed").unwrap_err();
         assert!(
             format!("{missing:#}").contains("submitted deployment command disappeared"),
             "{missing:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_submitted_command_returns_ok_for_archived_admitted_command() -> Result<()> {
+        let w = static_world()?;
+        w.two_deploys()?;
+        let archived_commands = read_history_commands(&w.world.state_store);
+        let cmd = archived_commands
+            .first()
+            .context("expected an archived admitted command")?;
+        assert_eq!(
+            poll_submitted_command(&w.world.state_store, &cmd.command_id)?,
+            Some(1)
         );
         Ok(())
     }
