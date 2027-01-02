@@ -71,19 +71,33 @@ fn is_refused_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// Units whose binaries suspend, hibernate or open recovery: no property
-/// reveals it, so they are refused by name, on every name they answer to.
-const HOST_NAMES: [&str; 6] = [
+/// Units whose binaries suspend, hibernate, open recovery, or hold core host
+/// access/storage/container/firewall plumbing: refused by name on every name
+/// they answer to.
+const HOST_NAMES: [&str; 16] = [
     "systemd-suspend.service",
     "systemd-hibernate.service",
     "systemd-hybrid-sleep.service",
     "systemd-suspend-then-hibernate.service",
     "rescue.service",
     "emergency.service",
+    "ssh.service",
+    "sshd.service",
+    "docker.service",
+    "containerd.service",
+    "systemd-journald.service",
+    "systemd-logind.service",
+    "dbus.service",
+    "systemd-udevd.service",
+    "ufw.service",
+    "nftables.service",
 ];
 
 fn is_host_name(name: &str) -> bool {
-    HOST_NAMES.iter().any(|host| name.eq_ignore_ascii_case(host))
+    let lower = name.to_ascii_lowercase();
+    HOST_NAMES.iter().any(|host| lower == *host)
+        || lower.starts_with("wg-quick@")
+        || lower.ends_with(".mount")
 }
 
 // ---------------------------------------------------------------- grammar --
@@ -659,6 +673,16 @@ pub(crate) struct UnitFacts {
     /// The units bound to this one at runtime (`BoundBy=`): systemd stops
     /// them when this unit stops, whatever the job mode.
     pub(crate) bound_by: Vec<String>,
+    /// Units systemd stops when this unit stops (`PropagatesStopTo=`).
+    pub(crate) propagates_stop_to: Vec<String>,
+    /// Units systemd reloads when this unit reloads (`PropagatesReloadTo=`).
+    pub(crate) propagates_reload_to: Vec<String>,
+    /// Units triggered by this socket/timer/path (`Triggers=`).
+    pub(crate) triggers: Vec<String>,
+    /// Target unit named by `Unit=` (on timers/paths/sockets).
+    pub(crate) unit: Vec<String>,
+    /// Whether systemd may stop this unit whenever nothing needs it (`StopWhenUnneeded=yes`).
+    pub(crate) stop_when_unneeded: bool,
     /// The units this one upholds (`Upholds=`): systemd starts them in a full
     /// transaction whenever this unit is active, whatever the job mode.
     pub(crate) upholds: Vec<String>,
@@ -746,13 +770,32 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
             return Ok(Some(refused(name, Via::Host)));
         }
     }
-    if verb != Verb::Reload && !facts.on_end.is_empty() {
+    if !facts.on_end.is_empty() {
         return Ok(Some(refused(unit, Via::OnEnd)));
     }
     if matches!(verb, Verb::Stop | Verb::Restart)
-        && let Some(bound) = facts.bound_by.first()
+        && let Some(bound) = facts
+            .bound_by
+            .first()
+            .or_else(|| facts.propagates_stop_to.first())
     {
         return Ok(Some(refused(bound, Via::Bound)));
+    }
+    if verb == Verb::Reload
+        && let Some(reloaded) = facts.propagates_reload_to.first()
+    {
+        return Ok(Some(refused(reloaded, Via::Bound)));
+    }
+    for target in facts.triggers.iter().chain(facts.unit.iter()) {
+        if is_refused_name(target) {
+            return Ok(Some(refused(target, Via::Alias)));
+        }
+        if is_host_name(target) {
+            return Ok(Some(refused(target, Via::Host)));
+        }
+    }
+    if facts.stop_when_unneeded {
+        return Ok(Some(refused(unit, Via::Bound)));
     }
     if matches!(verb, Verb::Start | Verb::Restart) && !facts.upholds.is_empty() {
         return Ok(Some(refused(unit, Via::Upholds)));
@@ -1264,7 +1307,16 @@ fn show_properties() -> String {
         .into_iter()
         .chain(ACTIONS)
         .chain(ON_END)
-        .chain(["BoundBy", "Upholds", "ConsistsOf"])
+        .chain([
+            "BoundBy",
+            "PropagatesStopTo",
+            "PropagatesReloadTo",
+            "Triggers",
+            "Unit",
+            "StopWhenUnneeded",
+            "Upholds",
+            "ConsistsOf",
+        ])
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1278,8 +1330,16 @@ fn parse_show(output: &str) -> Result<UnitFacts> {
         match key {
             "Id" => facts.id = value.to_owned(),
             "Names" => facts.names = parse_names(value),
-            "LoadState" => facts.not_found = value == "not-found",
+            "LoadState" => {
+                facts.not_found =
+                    matches!(value, "not-found" | "masked" | "error" | "bad-setting");
+            }
             "BoundBy" => facts.bound_by = parse_names(value),
+            "PropagatesStopTo" => facts.propagates_stop_to = parse_names(value),
+            "PropagatesReloadTo" => facts.propagates_reload_to = parse_names(value),
+            "Triggers" => facts.triggers = parse_names(value),
+            "Unit" => facts.unit = parse_names(value),
+            "StopWhenUnneeded" => facts.stop_when_unneeded = value == "yes",
             "Upholds" => facts.upholds = parse_names(value),
             "ConsistsOf" => facts.consists_of = parse_names(value),
             _ if ACTIONS.contains(&key) => {
@@ -2274,7 +2334,6 @@ mod tests {
     fn any_unit_outside_the_refused_set_runs() {
         let h = harness();
         let units = [
-            "wg-quick@wg0.service",
             "nginx.service",
             "matrix-synapse.service",
             "ssh.socket",
@@ -2484,7 +2543,7 @@ mod tests {
         ];
         for (property, value) in properties {
             h.describe("ender.service", &[(property, value)]);
-            for verb in [Verb::Start, Verb::Stop, Verb::Restart] {
+            for verb in all_verbs() {
                 assert_eq!(
                     outcome_of_unit(&h, verb, "ender.service"),
                     Outcome::Refused(Refused::AlwaysRefused {
@@ -2494,7 +2553,6 @@ mod tests {
                     "{verb:?} {property}={value}"
                 );
             }
-            assert_eq!(outcome_of_unit(&h, Verb::Reload, "ender.service"), Outcome::Ran);
         }
         // `none` and an empty list say the unit does nothing at its end.
         h.describe(
@@ -2504,7 +2562,7 @@ mod tests {
         for verb in all_verbs() {
             assert_eq!(outcome_of_unit(&h, verb, "calm.service"), Outcome::Ran, "{verb:?}");
         }
-        assert_eq!(h.runs().len(), 11);
+        assert_eq!(h.runs().len(), 4);
     }
 
     #[test]
@@ -2517,6 +2575,18 @@ mod tests {
             "systemd-suspend-then-hibernate.service",
             "rescue.service",
             "emergency.service",
+            "ssh.service",
+            "sshd.service",
+            "docker.service",
+            "containerd.service",
+            "systemd-journald.service",
+            "systemd-logind.service",
+            "dbus.service",
+            "systemd-udevd.service",
+            "ufw.service",
+            "nftables.service",
+            "wg-quick@wg0.service",
+            "var-lib-gamecult.mount",
         ];
         h.describe("sleepy.service", &[("Names", "sleepy.service systemd-hibernate.service")]);
         for verb in all_verbs() {
@@ -3122,14 +3192,75 @@ mod tests {
         assert_eq!(
             show_properties(),
             "Id,Names,LoadState,SuccessAction,FailureAction,StartLimitAction,JobTimeoutAction,\
-             OnFailure,OnSuccess,BoundBy,Upholds,ConsistsOf"
+             OnFailure,OnSuccess,BoundBy,PropagatesStopTo,PropagatesReloadTo,Triggers,Unit,\
+             StopWhenUnneeded,Upholds,ConsistsOf"
         );
         // A backslash outside quotes is a backslash; inside, it escapes one character.
         assert_eq!(parse_names("a\\b c\\\\d"), ["a\\b", "c\\\\d"]);
         assert_eq!(parse_names("\"a\\\"b\" \"\" c"), ["a\"b", "", "c"]);
         assert!(parse_names("   ").is_empty());
-        let gone = parse_show("Id=\\x22a.service\\x22.service\nLoadState=not-found\n").unwrap();
-        assert!(gone.not_found);
+        for state in ["not-found", "masked", "error", "bad-setting"] {
+            let gone = parse_show(&format!("Id=\\x22a.service\\x22.service\nLoadState={state}\n")).unwrap();
+            assert!(gone.not_found, "{state}");
+        }
+    }
+
+    #[test]
+    fn propagated_and_triggered_refusals_and_stop_when_unneeded_are_enforced() {
+        let h = harness();
+        h.describe("prop-stop.service", &[("PropagatesStopTo", "dep.service")]);
+        for verb in [Verb::Stop, Verb::Restart] {
+            assert_eq!(
+                outcome_of_unit(&h, verb, "prop-stop.service"),
+                Outcome::Refused(Refused::AlwaysRefused {
+                    unit: "dep.service".into(),
+                    via: Via::Bound
+                })
+            );
+        }
+        assert_eq!(outcome_of_unit(&h, Verb::Start, "prop-stop.service"), Outcome::Ran);
+
+        h.describe("prop-reload.service", &[("PropagatesReloadTo", "dep.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Reload, "prop-reload.service"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "dep.service".into(),
+                via: Via::Bound
+            })
+        );
+        assert_eq!(outcome_of_unit(&h, Verb::Start, "prop-reload.service"), Outcome::Ran);
+
+        h.describe("sneaky.timer", &[("Triggers", "idunn-yggdrasil.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "sneaky.timer"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "idunn-yggdrasil.service".into(),
+                via: Via::Alias
+            })
+        );
+
+        h.describe("hosty.path", &[("Unit", "ssh.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "hosty.path"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "ssh.service".into(),
+                via: Via::Host
+            })
+        );
+
+        h.describe("ephemeral.service", &[("StopWhenUnneeded", "yes")]);
+        for verb in all_verbs() {
+            assert_eq!(
+                outcome_of_unit(&h, verb, "ephemeral.service"),
+                Outcome::Refused(Refused::AlwaysRefused {
+                    unit: "ephemeral.service".into(),
+                    via: Via::Bound
+                })
+            );
+        }
+
+        h.describe("benign.timer", &[("Triggers", "apt-daily.service")]);
+        assert_eq!(outcome_of_unit(&h, Verb::Start, "benign.timer"), Outcome::Ran);
     }
 
     #[test]
@@ -3959,9 +4090,9 @@ mod tests {
     fn real_host_unit_set() {
         for name in [
             "bifrost", "forgejo", "forgejo-eureka", "nginx", "matrix-synapse", "redis-server",
-            "huginn@eureka", "huginn@void", "mind-heartbeat", "heimdall", "ssh", "docker", "containerd",
+            "huginn@eureka", "huginn@void", "mind-heartbeat", "heimdall",
             "postgresql@16-main", "claude-connector", "persona-matrix-mouth", "voidbot",
-            "wg-quick@wg-gamecult", "cron", "apt-daily",
+            "cron", "apt-daily",
         ] {
             let unit = format!("{name}.service");
             for verb in all_verbs() {
