@@ -29292,7 +29292,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // Part D: archived failed CommandKind::Continuity in history.cc must keep
         // the incumbent Expected-only (no activation, no lease) on topology rebuild.
         {
-            let cont_world = route_proof::admitted_stateful_world()?;
+            let cont_world = route_proof::stateful_deploy_at_awaiting_ready()?;
             let cont_inc = ControlSnapshot::read(&cont_world.world.state_store)?
                 .admitted
                 .into_iter()
@@ -29304,14 +29304,12 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 cont_inc.expected.target,
                 cont_inc.expected.canonical_sha256()?
             );
-            let cont_tx = seeded_transaction(
-                &cont_world.world,
-                DeploymentPhase::Warming,
-                CommandKind::Continuity,
-                Some(&cont_inc),
-            )?;
+            let cont_tx = cont_world.transaction()?;
             let stored = resident_id(&cont_world.world, &cont_tx.transaction_id)?;
             let mut next = stored.value.clone();
+            next.kind = CommandKind::Continuity;
+            next.fencing = None;
+            next.leasing = None;
             next.pre_fencing_abort = Some(PreFencingAbort {
                 error: "simulated continuity abort".to_string(),
                 candidate_cleanup: CleanupEvidence::Complete,
