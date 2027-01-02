@@ -29132,10 +29132,15 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         {
             let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
             let mut next = stored.value.clone();
-            next.post_fencing_abort.as_mut().unwrap().source_cleanup = CleanupEvidence::Complete;
+            let abort_error = {
+                let abort = next.post_fencing_abort.as_mut().unwrap();
+                abort.source_cleanup = CleanupEvidence::Complete;
+                abort.error.clone()
+            };
             next.phase = DeploymentPhase::Complete;
+            next.phase_deadline = None;
             next.completion = Some(TransactionCompletion::FailedAfterFencing {
-                error: "simulated post-fencing abort".to_string(),
+                error: abort_error,
                 recovery: TerminalRecovery::default(),
             });
             replace_transaction(&routed.world.state_store, &stored, &next)?;
