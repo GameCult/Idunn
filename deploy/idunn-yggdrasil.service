@@ -42,7 +42,7 @@ ExecStart=/usr/local/bin/idunn serve \
   --staging-root /var/lib/gamecult/idunn/staging \
   --topology-store /var/lib/gamecult/idunn-projection/topology.cc \
   --incident-store /var/lib/gamecult/idunn-projection/incidents.cc \
-  --idunn-identity-store /var/lib/gamecult/idunn/idunn-service-identity.cc \
+  --idunn-identity-store /var/lib/gamecult/idunn/identity/idunn-service-identity.cc \
   --odin-correlation-store /var/lib/gamecult/odin/topology.cc \
   --odin-trust-anchor /etc/gamecult/idunn/odin-topology-anchor.cc \
   --host-actuator-bind 10.77.0.1:17890 \
@@ -62,12 +62,16 @@ RuntimeDirectoryMode=0750
 
 PrivateTmp=yes
 ProtectHome=yes
-# ProtectSystem=full keeps /usr and /etc read-only, then the paths Idunn
-# actually actuates are re-opened one at a time. This list is the blast radius,
-# and it is the reason running as root is tolerable: root plus an enumerated
-# write set is narrower than root everywhere.
-ProtectSystem=full
-ReadWritePaths=/etc/gamecult/idunn
+# ProtectSystem=strict mounts the entire filesystem hierarchy read-only except
+# /dev, /proc, and /sys, then only the paths Idunn actually actuates are
+# re-opened below. /etc/gamecult/idunn (bindings, steward.toml, matrix-token,
+# odin-topology-anchor.cc) stays read-only: Idunn admits against operator
+# authority and never writes it. /var/lib/gamecult/idunn-orders is masked off
+# so Idunn cannot read or alter the steward order ledger; Idunn's own signing
+# identity lives in /var/lib/gamecult/idunn/identity (0700) so idunn-orders can
+# mask that directory without single-file bind-mount detachment.
+ProtectSystem=strict
+InaccessiblePaths=/var/lib/gamecult/idunn-orders
 ReadWritePaths=/etc/nginx/idunn-stream-routes
 # ufw keeps its rule files under /etc/ufw; the route driver owns one allow per
 # routed stable endpoint and writes it through ufw.

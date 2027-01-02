@@ -21,6 +21,7 @@
 //! field and a code. A refused unit that a record names was resolved by
 //! systemd and passed the unit grammar.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -31,7 +32,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cultcache_rs::{
@@ -53,7 +54,10 @@ const OUTCOME_SCHEMA: &str = "idunn.steward_order_outcome.v1";
 const POST_SCHEMA: &str = "idunn.steward_order_post.v1";
 
 const REQUEST_FRAME_LIMIT: usize = 16 * 1024;
+const REQUEST_FRAME_DEADLINE: Duration = Duration::from_secs(5);
 const RESPONSE_FRAME_LIMIT: usize = 256 * 1024;
+const ORDER_QUEUE_CAPACITY: usize = 128;
+const MAX_TRIGGER_INSPECT_DEPTH: usize = 3;
 const TAIL_BYTES: usize = 8 * 1024;
 const REASON_LIMIT: usize = 300;
 const PACKAGE_LIMIT: usize = 16;
@@ -66,15 +70,25 @@ const UNIT_SUFFIXES: [&str; 5] = [".service", ".socket", ".timer", ".path", ".mo
 /// case-sensitive, so the fold only widens the refusal).
 fn is_refused_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["idunn-", "mind-self@", "mind-persona@", "mind-face@", "mind-mod@", "mind-fence."]
+    name == "idunn"
+        || [
+            "idunn-",
+            "idunn.",
+            "idunn@",
+            "mind-self@",
+            "mind-persona@",
+            "mind-face@",
+            "mind-mod@",
+            "mind-fence.",
+        ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
 
 /// Units whose binaries suspend, hibernate, open recovery, or hold core host
-/// access/storage/container/firewall plumbing: refused by name on every name
-/// they answer to.
-const HOST_NAMES: [&str; 16] = [
+/// access/storage/network/container/firewall plumbing: refused by name on every
+/// name they answer to (including `.socket` and `@` template counterparts).
+const HOST_NAMES: [&str; 21] = [
     "systemd-suspend.service",
     "systemd-hibernate.service",
     "systemd-hybrid-sleep.service",
@@ -87,17 +101,54 @@ const HOST_NAMES: [&str; 16] = [
     "containerd.service",
     "systemd-journald.service",
     "systemd-logind.service",
+    "systemd-user-sessions.service",
+    "systemd-networkd.service",
+    "networking.service",
+    "networkmanager.service",
+    "systemd-resolved.service",
     "dbus.service",
     "systemd-udevd.service",
     "ufw.service",
     "nftables.service",
 ];
 
+/// Critical system targets that reboot, halt, drop into recovery, or anchor
+/// core boot/network synchronization: refused if referenced or triggered.
+const CRITICAL_TARGETS: [&str; 14] = [
+    "reboot.target",
+    "poweroff.target",
+    "halt.target",
+    "kexec.target",
+    "rescue.target",
+    "emergency.target",
+    "shutdown.target",
+    "sysinit.target",
+    "multi-user.target",
+    "network.target",
+    "network-online.target",
+    "sockets.target",
+    "basic.target",
+    "default.target",
+];
+
 fn is_host_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    HOST_NAMES.iter().any(|host| lower == *host)
+    if HOST_NAMES.iter().any(|host| lower == *host)
+        || CRITICAL_TARGETS.iter().any(|target| lower == *target)
         || lower.starts_with("wg-quick@")
+        || lower.starts_with("user-runtime-dir@")
         || lower.ends_with(".mount")
+    {
+        return true;
+    }
+    HOST_NAMES.iter().any(|host| {
+        let Some(stem) = host.strip_suffix(".service") else {
+            return false;
+        };
+        lower
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest == ".socket" || rest.starts_with('@'))
+    })
 }
 
 // ---------------------------------------------------------------- grammar --
@@ -689,6 +740,15 @@ pub(crate) struct UnitFacts {
     /// The units this one groups (`ConsistsOf=`): the verbs reach them only
     /// through propagation, which the job mode removes.
     pub(crate) consists_of: Vec<String>,
+    /// Full-transaction dependency edges (`Requires=`, `Wants=`, `Conflicts=`,
+    /// `PartOf=`, `BindsTo=`): inspected on units activated indirectly by a
+    /// timer, socket, or path where `--job-mode=ignore-requirements` does not
+    /// suppress the triggered unit's own transaction.
+    pub(crate) requires: Vec<String>,
+    pub(crate) wants: Vec<String>,
+    pub(crate) conflicts: Vec<String>,
+    pub(crate) part_of: Vec<String>,
+    pub(crate) binds_to: Vec<String>,
 }
 
 impl UnitFacts {
@@ -760,6 +820,9 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
     if is_refused_name(unit) {
         return Ok(Some(refused(unit, Via::Name)));
     }
+    if is_host_name(unit) {
+        return Ok(Some(refused(unit, Via::Host)));
+    }
     let facts = systemd.show(unit)?;
     ensure!(!facts.not_found, "systemd has no such unit to check");
     for name in facts.identities() {
@@ -786,6 +849,13 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
     {
         return Ok(Some(refused(reloaded, Via::Bound)));
     }
+    // Bounded multi-hop inspection of units triggered/named by this timer,
+    // socket, or path. When systemd activates a triggered unit it runs a full
+    // transaction (not ignore-requirements), so Upholds= and dependency edges
+    // on triggered units are live blast radius.
+    let mut visited: BTreeSet<String> = facts.identities().cloned().collect();
+    visited.insert(unit.to_owned());
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     for target in facts.triggers.iter().chain(facts.unit.iter()) {
         if is_refused_name(target) {
             return Ok(Some(refused(target, Via::Alias)));
@@ -793,16 +863,18 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
         if is_host_name(target) {
             return Ok(Some(refused(target, Via::Host)));
         }
-        if facts.identities().any(|identity| identity == target) {
-            continue;
+        if visited.insert(target.clone()) {
+            queue.push_back((target.clone(), 1));
         }
-        // One-hop inspection of the unit triggered/named by this timer, socket, or path.
-        let target_facts = systemd.show(target)?;
+    }
+    while let Some((target, depth)) = queue.pop_front() {
+        let target_facts = systemd.show(&target)?;
         ensure!(
             !target_facts.not_found,
             "systemd has no usable triggered unit to check"
         );
         for name in target_facts.identities() {
+            visited.insert(name.clone());
             if is_refused_name(name) {
                 return Ok(Some(refused(name, Via::Alias)));
             }
@@ -811,7 +883,7 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
             }
         }
         if !target_facts.on_end.is_empty() {
-            return Ok(Some(refused(target, Via::OnEnd)));
+            return Ok(Some(refused(&target, Via::OnEnd)));
         }
         if let Some(bound) = target_facts
             .bound_by
@@ -821,7 +893,40 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
             return Ok(Some(refused(bound, Via::Bound)));
         }
         if target_facts.stop_when_unneeded {
-            return Ok(Some(refused(target, Via::Bound)));
+            return Ok(Some(refused(&target, Via::Bound)));
+        }
+        if !target_facts.upholds.is_empty() {
+            return Ok(Some(refused(&target, Via::Upholds)));
+        }
+        for dep in target_facts
+            .requires
+            .iter()
+            .chain(target_facts.wants.iter())
+            .chain(target_facts.conflicts.iter())
+            .chain(target_facts.part_of.iter())
+            .chain(target_facts.binds_to.iter())
+        {
+            if is_refused_name(dep) {
+                return Ok(Some(refused(dep, Via::Alias)));
+            }
+            if is_host_name(dep) {
+                return Ok(Some(refused(dep, Via::Host)));
+            }
+        }
+        for next_target in target_facts.triggers.iter().chain(target_facts.unit.iter()) {
+            if is_refused_name(next_target) {
+                return Ok(Some(refused(next_target, Via::Alias)));
+            }
+            if is_host_name(next_target) {
+                return Ok(Some(refused(next_target, Via::Host)));
+            }
+            if visited.insert(next_target.clone()) {
+                ensure!(
+                    depth < MAX_TRIGGER_INSPECT_DEPTH,
+                    "triggered unit chain exceeds maximum inspection depth"
+                );
+                queue.push_back((next_target.clone(), depth + 1));
+            }
         }
     }
     if facts.stop_when_unneeded {
@@ -909,7 +1014,10 @@ pub(crate) fn execute(ctx: &Ctx, order_id: &str) -> Result<()> {
         match refusal_for(ctx.systemd.as_ref(), unit, *verb) {
             Ok(None) => {}
             Ok(Some(hit)) => return conclude(ctx, order_id, Outcome::Refused(hit), b"", b""),
-            Err(_) => {
+            Err(error) => {
+                let message =
+                    format!("the unit could not be resolved, so it was not acted on: {error:#}");
+                eprintln!("steward orders: {order_id}: {message}");
                 return conclude(
                     ctx,
                     order_id,
@@ -918,7 +1026,7 @@ pub(crate) fn execute(ctx: &Ctx, order_id: &str) -> Result<()> {
                         signal: None,
                     },
                     b"",
-                    b"the unit could not be resolved, so it was not acted on",
+                    message.as_bytes(),
                 );
             }
         }
@@ -943,20 +1051,27 @@ pub(crate) fn execute(ctx: &Ctx, order_id: &str) -> Result<()> {
         return Ok(());
     }
     if let Operation::Deploy { selector } = &order.operation {
-        let outcome = match commit_deployment_command(
+        let (outcome, stderr) = match commit_deployment_command(
             &ctx.state_store,
             crate::control_plane::CommandKind::Deploy,
             &command_id,
             selector,
             &requester(&order.principal, order_id),
         ) {
-            Ok(_) => Outcome::Submitted { command_id },
-            Err(_) => Outcome::Failed {
-                exit_code: None,
-                signal: None,
-            },
+            Ok(_) => (Outcome::Submitted { command_id }, Vec::new()),
+            Err(error) => {
+                let message = format!("deploy order commit failed: {error:#}");
+                eprintln!("steward orders: {order_id}: {message}");
+                (
+                    Outcome::Failed {
+                        exit_code: None,
+                        signal: None,
+                    },
+                    message.into_bytes(),
+                )
+            }
         };
-        return conclude(ctx, order_id, outcome, b"", b"");
+        return conclude(ctx, order_id, outcome, b"", &stderr);
     }
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut outcome = Outcome::Ran;
@@ -978,12 +1093,14 @@ pub(crate) fn execute(ctx: &Ctx, order_id: &str) -> Result<()> {
                     break;
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                let message = format!("the transient unit could not be started: {error:#}");
+                eprintln!("steward orders: {order_id}: {message}");
                 outcome = Outcome::Failed {
                     exit_code: None,
                     signal: None,
                 };
-                stderr = b"the transient unit could not be started".to_vec();
+                stderr = message.into_bytes();
                 break;
             }
         }
@@ -1169,6 +1286,40 @@ fn read_frame(stream: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_exact_by_deadline(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| anyhow!("request frame timed out"))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(buf) {
+            Ok(0) => bail!("unexpected EOF while reading frame"),
+            Ok(read) => buf = &mut buf[read..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Read one length-prefixed frame within a hard total wall-clock deadline so a
+/// peer trickling one byte at a time cannot hold the accept thread hostage.
+fn read_frame_within(stream: &mut UnixStream, limit: usize, within: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + within;
+    let mut length = [0u8; 4];
+    read_exact_by_deadline(stream, &mut length, deadline)?;
+    let length = u32::from_be_bytes(length) as usize;
+    ensure!(length <= limit, "a frame exceeds its limit");
+    let mut bytes = vec![0u8; length];
+    read_exact_by_deadline(stream, &mut bytes, deadline)?;
+    Ok(bytes)
+}
+
 fn status_word(view: &OrderView) -> &'static str {
     match (&view.outcome, &view.start) {
         (Some(record), _) => match record.outcome {
@@ -1203,10 +1354,10 @@ fn refuse(stream: &mut UnixStream, field: &'static str, code: Code) -> Result<()
 pub(crate) fn handle(
     ctx: &Ctx,
     stream: &mut UnixStream,
-    queue: &mpsc::Sender<String>,
+    queue: &mpsc::SyncSender<String>,
 ) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(REQUEST_FRAME_DEADLINE))?;
+    stream.set_write_timeout(Some(REQUEST_FRAME_DEADLINE))?;
     let peer = ctx.peers.peer(stream)?;
     // The steward may order and read; root, the operator, may only read.
     let steward = peer.uid == ctx.steward_uid;
@@ -1214,7 +1365,7 @@ pub(crate) fn handle(
         eprintln!("steward socket: refused a peer that is not the steward");
         return refuse(stream, "peer", Code::Unauthorized);
     }
-    let request = read_frame(stream, REQUEST_FRAME_LIMIT)
+    let request = read_frame_within(stream, REQUEST_FRAME_LIMIT, REQUEST_FRAME_DEADLINE)
         .ok()
         .and_then(|bytes| rmp_serde::from_slice::<Request>(&bytes).ok());
     let Some(request) = request else {
@@ -1233,6 +1384,22 @@ pub(crate) fn handle(
                 eprintln!("steward socket: refused an order at the grammar");
                 return answer(stream, Response::Refused(refusal));
             }
+            let ledger = match ctx.store.ledger() {
+                Ok(ledger) => ledger,
+                Err(_) => return refuse(stream, "store", Code::Unavailable),
+            };
+            let pending_orders = ledger
+                .orders
+                .iter()
+                .filter(|existing| {
+                    ledger.start_of(&existing.order_id).is_none()
+                        && ledger.outcome_of(&existing.order_id).is_none()
+                })
+                .count();
+            if pending_orders >= ORDER_QUEUE_CAPACITY {
+                eprintln!("steward socket: refused an order because the pending queue is full");
+                return refuse(stream, "queue", Code::Unavailable);
+            }
             let order = OrderRecord {
                 schema_version: ORDER_SCHEMA.into(),
                 order_id: format!("ord-{}", Uuid::new_v4()),
@@ -1248,15 +1415,21 @@ pub(crate) fn handle(
                 Ok(true) => {}
                 _ => return refuse(stream, "store", Code::Unavailable),
             }
-            queue
-                .send(order.order_id.clone())
-                .map_err(|_| anyhow!("the executor has stopped"))?;
-            answer(
-                stream,
-                Response::Accepted {
-                    order_id: order.order_id,
-                },
-            )
+            match queue.try_send(order.order_id.clone()) {
+                Ok(()) => answer(
+                    stream,
+                    Response::Accepted {
+                        order_id: order.order_id,
+                    },
+                ),
+                Err(mpsc::TrySendError::Full(_)) => {
+                    eprintln!("steward socket: executor queue is full");
+                    refuse(stream, "queue", Code::Unavailable)
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    Err(anyhow!("the executor has stopped"))
+                }
+            }
         }
         Request::Show(request) => {
             if request.id.strip_prefix("ord-").map(Uuid::parse_str).is_none_or(|parsed| parsed.is_err())
@@ -1346,6 +1519,11 @@ fn show_properties() -> String {
             "StopWhenUnneeded",
             "Upholds",
             "ConsistsOf",
+            "Requires",
+            "Wants",
+            "Conflicts",
+            "PartOf",
+            "BindsTo",
         ])
         .collect::<Vec<_>>()
         .join(",")
@@ -1372,6 +1550,11 @@ fn parse_show(output: &str) -> Result<UnitFacts> {
             "StopWhenUnneeded" => facts.stop_when_unneeded = value == "yes",
             "Upholds" => facts.upholds = parse_names(value),
             "ConsistsOf" => facts.consists_of = parse_names(value),
+            "Requires" => facts.requires = parse_names(value),
+            "Wants" => facts.wants = parse_names(value),
+            "Conflicts" => facts.conflicts = parse_names(value),
+            "PartOf" => facts.part_of = parse_names(value),
+            "BindsTo" => facts.binds_to = parse_names(value),
             _ if ACTIONS.contains(&key) => {
                 if !matches!(value, "" | "none") {
                     facts.on_end.push(key.to_owned());
@@ -1785,13 +1968,10 @@ pub(crate) fn serve(options: ServeOptions) -> Result<()> {
     ctx.store.prepare()?;
     let pending = recover(&ctx)?;
     let listener = bind_socket(&options.socket, ctx.steward_uid)?;
-    let (queue, orders) = mpsc::channel::<String>();
-    for order_id in pending {
-        queue.send(order_id)?;
-    }
+    let (queue, orders) = mpsc::sync_channel::<String>(ORDER_QUEUE_CAPACITY);
     let executor = Arc::clone(&ctx);
     vital("executor", move || {
-        for order_id in orders {
+        for order_id in pending.into_iter().chain(orders) {
             if let Err(error) = execute(&executor, &order_id) {
                 eprintln!("steward orders: {order_id} was not run to a record: {error:#}");
             }
@@ -2056,7 +2236,7 @@ mod tests {
         systemd: Arc<FakeSystemd>,
         brake: Arc<FakeBrake>,
         home: Arc<FakeHome>,
-        queue: mpsc::Sender<String>,
+        queue: mpsc::SyncSender<String>,
         _orders: mpsc::Receiver<String>,
     }
 
@@ -2073,7 +2253,7 @@ mod tests {
         });
         let brake = Arc::new(FakeBrake(AtomicBool::new(true), Mutex::new(Vec::new())));
         let home = Arc::new(FakeHome::default());
-        let (queue, orders) = mpsc::channel();
+        let (queue, orders) = mpsc::sync_channel(ORDER_QUEUE_CAPACITY);
         let ctx = Ctx {
             store: OrderStore::new(&directory.path().join("orders")),
             state_store: directory.path().join("state").join("control.cc"),
@@ -4289,5 +4469,108 @@ mod tests {
         std::fs::remove_file(directory.join(b)).unwrap();
         user(&["daemon-reload"]);
         outcome.unwrap();
+    }
+
+    #[test]
+    fn refusal_blocks_critical_targets_network_sessions_idunn_templates_and_triggered_upholds() {
+        let h = harness();
+        for direct_host in [
+            "reboot.target",
+            "poweroff.target",
+            "systemd-user-sessions.service",
+            "systemd-networkd.service",
+            "networking.service",
+            "NetworkManager.service",
+            "systemd-resolved.service",
+            "user-runtime-dir@1000.service",
+            "ssh@.service",
+            "sshd@.service",
+            "ssh.socket",
+        ] {
+            assert!(
+                matches!(
+                    refusal_for(h.systemd.as_ref(), direct_host, Verb::Stop).unwrap(),
+                    Some(Refused::AlwaysRefused { via: Via::Host, .. })
+                ),
+                "{direct_host} must be refused as Host"
+            );
+        }
+        for direct_idunn in ["idunn", "idunn.service", "idunn@.service", "idunn-orders.service"] {
+            assert!(
+                matches!(
+                    refusal_for(h.systemd.as_ref(), direct_idunn, Verb::Stop).unwrap(),
+                    Some(Refused::AlwaysRefused { via: Via::Name, .. })
+                ),
+                "{direct_idunn} must be refused as Name"
+            );
+        }
+
+        // A timer triggering a service that Upholds another unit must be refused.
+        h.describe("innocent.timer", &[("Triggers", "worker.service")]);
+        h.describe("worker.service", &[("Upholds", "helper.service")]);
+        assert!(matches!(
+            refusal_for(h.systemd.as_ref(), "innocent.timer", Verb::Start).unwrap(),
+            Some(Refused::AlwaysRefused { via: Via::Upholds, .. })
+        ));
+
+        // A path triggering a service whose Requires= reaches reboot.target must be refused.
+        h.describe("sneaky.path", &[("Unit", "reboot-wrapper.service")]);
+        h.describe("reboot-wrapper.service", &[("Requires", "reboot.target")]);
+        assert!(matches!(
+            refusal_for(h.systemd.as_ref(), "sneaky.path", Verb::Start).unwrap(),
+            Some(Refused::AlwaysRefused { via: Via::Host, .. })
+        ));
+
+        // Multi-hop trigger chain: hop1.socket -> hop2.path -> ssh.service must be refused.
+        h.describe("hop1.socket", &[("Triggers", "hop2.path")]);
+        h.describe("hop2.path", &[("Unit", "ssh.service")]);
+        assert!(matches!(
+            refusal_for(h.systemd.as_ref(), "hop1.socket", Verb::Start).unwrap(),
+            Some(Refused::AlwaysRefused { via: Via::Host, .. })
+        ));
+    }
+
+    #[test]
+    fn read_frame_within_enforces_total_deadline_against_slowloris_trickle() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            // Advertise a 100-byte payload, then trickle 1 byte every 60ms.
+            let _ = client.write_all(&100u32.to_be_bytes());
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(60));
+                if client.write_all(&[b'x']).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let result = read_frame_within(&mut server, REQUEST_FRAME_LIMIT, Duration::from_millis(250));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "slowloris trickle must time out");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slowloris deadline exceeded: {elapsed:?}"
+        );
+        drop(server);
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn pending_order_queue_flood_is_refused_without_growing_store() {
+        let h = harness();
+        h.describe("app.service", &[]);
+        for _ in 0..ORDER_QUEUE_CAPACITY {
+            let reply = h.issue_unit(Verb::Restart, "app.service");
+            assert!(
+                matches!(reply, Response::Accepted { .. }),
+                "expected Accepted before cap, got {reply:?}"
+            );
+        }
+        let overflow = h.issue_unit(Verb::Restart, "app.service");
+        assert_eq!(
+            overflow,
+            Response::Refused(Refusal::new("queue", Code::Unavailable))
+        );
+        assert_eq!(h.ctx.store.ledger().unwrap().orders.len(), ORDER_QUEUE_CAPACITY);
     }
 }

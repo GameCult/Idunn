@@ -341,6 +341,8 @@ struct AttachedHost {
 }
 
 const MAX_PENDING_PER_HOST: usize = 8;
+const MAX_BUFFERED_REPORTS: usize = 64;
+const PENDING_HANDSHAKE_TTL: Duration = Duration::from_secs(15);
 
 /// One unverified connection awaiting a signed `Welcomed` reply over its fresh
 /// challenge nonce. Kept separate from `attached` so a replayed `Hello` can
@@ -351,7 +353,7 @@ struct PendingHost {
     actuator_version: String,
     session: CultNetRudpServerSessionContext,
     nonce: Vec<u8>,
-    order: u64,
+    created_at: Instant,
 }
 
 /// The Idunn-side listener for host actuators. Owns the socket and the
@@ -361,7 +363,6 @@ pub struct HostActuatorHub {
     hub: CultNetRudpServerHub,
     attached: BTreeMap<String, AttachedHost>,
     pending: BTreeMap<(SocketAddr, u64), PendingHost>,
-    pending_seq: u64,
 }
 
 impl HostActuatorHub {
@@ -384,7 +385,6 @@ impl HostActuatorHub {
             hub: CultNetRudpServerHub::new(options)?,
             attached: BTreeMap::new(),
             pending: BTreeMap::new(),
-            pending_seq: 0,
         })
     }
 
@@ -407,6 +407,7 @@ impl HostActuatorHub {
         anchors: &BTreeMap<String, ServiceIdentityTrustAnchor>,
         signer: &ServiceIdentitySigner<IdunnServiceIdentity>,
     ) -> Result<()> {
+        self.expire_stale_pending();
         for gone in self
             .hub
             .remove_timed_out_sessions(HOST_ACTUATOR_SESSION_TIMEOUT_MS)
@@ -463,12 +464,29 @@ impl HostActuatorHub {
         }
     }
 
+    fn expire_stale_pending(&mut self) {
+        let stale: Vec<(SocketAddr, u64)> = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.created_at.elapsed() >= PENDING_HANDSHAKE_TTL)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            if let Some(expired) = self.pending.remove(&key) {
+                let _ = self
+                    .hub
+                    .disconnect(&expired.session, b"handshake timed out".to_vec());
+            }
+        }
+    }
+
     fn attach(
         &mut self,
         session: CultNetRudpServerSessionContext,
         anchors: &BTreeMap<String, ServiceIdentityTrustAnchor>,
         signer: &ServiceIdentitySigner<IdunnServiceIdentity>,
     ) -> Result<()> {
+        self.expire_stale_pending();
         let hello = HostActuatorEnvelope::decode(&session.connect_payload)?;
         let host = hello.host.clone();
         let anchor = anchors
@@ -485,44 +503,37 @@ impl HostActuatorHub {
         else {
             bail!("host actuator opened its session with something other than Hello");
         };
+        let key = (session.remote_addr, session.session_generation);
+        ensure!(
+            !self.pending.contains_key(&key),
+            "duplicate Hello on an already pending handshake for {host:?}"
+        );
+        // Reject new Hellos when all pending slots for this host hold fresh
+        // in-flight handshakes so a replay flood cannot evict a legitimate
+        // pending handshake before its Welcome round trip completes.
+        let fresh_pending = self
+            .pending
+            .values()
+            .filter(|entry| entry.host == host)
+            .count();
+        ensure!(
+            fresh_pending < MAX_PENDING_PER_HOST,
+            "too many fresh pending handshakes for {host:?}"
+        );
         let nonce = Uuid::new_v4().as_bytes().to_vec();
         let welcome =
             HostActuatorEnvelope::request(&host, &nonce, 1, &HostActuatorRequest::Welcome, signer)?;
         self.hub
             .send(&session, HOST_ACTUATOR_CHANNEL, welcome.encode()?)?;
-        while self
-            .pending
-            .values()
-            .filter(|entry| entry.host == host)
-            .count()
-            >= MAX_PENDING_PER_HOST
-        {
-            let Some(oldest_key) = self
-                .pending
-                .iter()
-                .filter(|(_, entry)| entry.host == host)
-                .min_by_key(|(_, entry)| entry.order)
-                .map(|(key, _)| *key)
-            else {
-                break;
-            };
-            if let Some(evicted) = self.pending.remove(&oldest_key) {
-                let _ = self
-                    .hub
-                    .disconnect(&evicted.session, b"too many pending handshakes".to_vec());
-            }
-        }
-        let order = self.pending_seq;
-        self.pending_seq = self.pending_seq.wrapping_add(1);
         self.pending.insert(
-            (session.remote_addr, session.session_generation),
+            key,
             PendingHost {
                 host,
                 platform,
                 actuator_version,
                 session,
                 nonce,
-                order,
+                created_at: Instant::now(),
             },
         );
         Ok(())
@@ -534,12 +545,10 @@ impl HostActuatorHub {
         payload: &[u8],
         anchors: &BTreeMap<String, ServiceIdentityTrustAnchor>,
     ) -> Result<()> {
-        let envelope = HostActuatorEnvelope::decode(payload)?;
-        let host = envelope.host.clone();
         let key = (session.remote_addr, session.session_generation);
-        if self.pending.contains_key(&key) {
-            let pending = self.pending.remove(&key).expect("checked pending key");
+        if let Some(pending) = self.pending.remove(&key) {
             let verified = (|| -> Result<()> {
+                let envelope = HostActuatorEnvelope::decode(payload)?;
                 ensure!(
                     envelope.host == pending.host,
                     "Welcome reply names another host than Hello"
@@ -553,9 +562,9 @@ impl HostActuatorHub {
                     "sequence 1 must be the Welcome acknowledgement"
                 );
                 let anchor = anchors
-                    .get(&host)
-                    .with_context(|| format!("no workload binding names host {host:?}"))?;
-                let report = envelope.open_report(&host, anchor)?;
+                    .get(&pending.host)
+                    .with_context(|| format!("no workload binding names host {:?}", pending.host))?;
+                let report = envelope.open_report(&pending.host, anchor)?;
                 ensure!(
                     matches!(report, HostActuatorReport::Welcomed),
                     "sequence 1 must be the Welcome acknowledgement"
@@ -568,6 +577,7 @@ impl HostActuatorHub {
                     .disconnect(&pending.session, b"invalid Welcome reply".to_vec());
                 return Err(error);
             }
+            let host = pending.host;
             if let Some(previous) = self.attached.insert(
                 host.clone(),
                 AttachedHost {
@@ -587,6 +597,8 @@ impl HostActuatorHub {
             );
             return Ok(());
         }
+        let envelope = HostActuatorEnvelope::decode(payload)?;
+        let host = envelope.host.clone();
         let attached = self
             .attached
             .get_mut(&host)
@@ -608,6 +620,16 @@ impl HostActuatorHub {
             envelope.sequence != 1,
             "duplicate Welcome acknowledgement on an attached session"
         );
+        if attached.reports.len() >= MAX_BUFFERED_REPORTS {
+            let offending = attached.session.clone();
+            self.attached.remove(&host);
+            let _ = self
+                .hub
+                .disconnect(&offending, b"too many unsolicited reports".to_vec());
+            bail!(
+                "host actuator {host:?} exceeded {MAX_BUFFERED_REPORTS} buffered reports; disconnected"
+            );
+        }
         attached.reports.push_back((envelope.sequence, report));
         Ok(())
     }
@@ -644,7 +666,10 @@ impl HostActuatorHub {
                     "detached while a request was outstanding",
                 ));
             };
-            if attached.session.session_generation != session.session_generation {
+            if attached.session.session_generation != session.session_generation
+                || attached.session.remote_addr != session.remote_addr
+                || attached.nonce != nonce
+            {
                 return Err(unobservable(
                     host,
                     "reconnected while a request was outstanding",
@@ -1499,6 +1524,311 @@ mod tests {
         }
         assert_eq!(hub.pending.len(), MAX_PENDING_PER_HOST);
         assert!(!hub.is_attached("raven"));
+        Ok(())
+    }
+
+    #[test]
+    fn hello_flood_does_not_evict_fresh_pending_handshake_and_garbage_disconnects_pending() -> Result<()> {
+        let (_temp, idunn, host) = identities()?;
+        let mut hub = HostActuatorHub::bind("127.0.0.1:0".parse()?)?;
+        let hub_addr = hub.local_addr()?;
+        let anchors: BTreeMap<String, ServiceIdentityTrustAnchor> =
+            [("raven".to_string(), host.trust_anchor()?)].into();
+        let hello_bytes = HostActuatorEnvelope::report(
+            "raven",
+            &[],
+            0,
+            &HostActuatorReport::Hello {
+                platform: "test".into(),
+                actuator_version: "0".into(),
+            },
+            &host,
+        )?
+        .encode()?;
+        let make_client = |name: &str| -> Result<cultnet_rs::CultNetRudpSocketTransportConnection> {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            socket.set_nonblocking(true)?;
+            cultnet_rs::CultNetRudpSocketTransportConnection::new(
+                cultnet_rs::CultNetRudpSocketTransportOptions::client(
+                    name,
+                    socket,
+                    hub_addr,
+                    HOST_ACTUATOR_CONNECTION_ID,
+                ),
+            )
+        };
+
+        // Start one legitimate pending handshake and capture its Welcome challenge.
+        let mut legitimate = make_client("legitimate")?;
+        legitimate.connect(hello_bytes.clone())?;
+        let mut legit_nonce = None;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            legitimate.poll_resends()?;
+            if let Some(frame) = legitimate.receive_once()? {
+                let env = HostActuatorEnvelope::decode(&frame.payload)?;
+                legit_nonce = Some(env.session_nonce);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let legit_nonce = legit_nonce.expect("legitimate pending welcome");
+
+        // Flood more than MAX_PENDING_PER_HOST fresh Hellos; legitimate must NOT be evicted.
+        let mut flooders = Vec::new();
+        for index in 0..(MAX_PENDING_PER_HOST + 3) {
+            let mut client = make_client(&format!("flood-{index}"))?;
+            client.connect(hello_bytes.clone())?;
+            flooders.push(client);
+            for _ in 0..15 {
+                hub.service(&anchors, &idunn)?;
+                for c in &mut flooders {
+                    c.poll_resends()?;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(hub.pending.len(), MAX_PENDING_PER_HOST);
+
+        // Sending unparseable garbage on a pending connection must drop it from pending immediately.
+        flooders[0].send(HOST_ACTUATOR_CHANNEL, b"not-valid-msgpack".to_vec())?;
+        for _ in 0..30 {
+            hub.service(&anchors, &idunn)?;
+            flooders[0].poll_resends()?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            hub.pending.len(),
+            MAX_PENDING_PER_HOST - 1,
+            "unparseable frame on pending handshake must immediately remove it"
+        );
+
+        // Legitimate client completes its Welcome reply and attaches cleanly.
+        let ack = HostActuatorEnvelope::report(
+            "raven",
+            &legit_nonce,
+            1,
+            &HostActuatorReport::Welcomed,
+            &host,
+        )?;
+        legitimate.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            legitimate.poll_resends()?;
+            if hub.is_attached("raven") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            hub.is_attached("raven"),
+            "fresh legitimate pending handshake must survive a Hello flood"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsolicited_report_flood_caps_buffer_and_disconnects_peer() -> Result<()> {
+        let (_temp, idunn, host) = identities()?;
+        let mut hub = HostActuatorHub::bind("127.0.0.1:0".parse()?)?;
+        let hub_addr = hub.local_addr()?;
+        let anchors: BTreeMap<String, ServiceIdentityTrustAnchor> =
+            [("raven".to_string(), host.trust_anchor()?)].into();
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.set_nonblocking(true)?;
+        let mut client = cultnet_rs::CultNetRudpSocketTransportConnection::new(
+            cultnet_rs::CultNetRudpSocketTransportOptions::client(
+                "flooder",
+                socket,
+                hub_addr,
+                HOST_ACTUATOR_CONNECTION_ID,
+            ),
+        )?;
+        let hello = HostActuatorEnvelope::report(
+            "raven",
+            &[],
+            0,
+            &HostActuatorReport::Hello {
+                platform: "test".into(),
+                actuator_version: "0".into(),
+            },
+            &host,
+        )?;
+        client.connect(hello.encode()?)?;
+        let mut session_nonce = None;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            client.poll_resends()?;
+            if let Some(frame) = client.receive_once()? {
+                let env = HostActuatorEnvelope::decode(&frame.payload)?;
+                session_nonce = Some(env.session_nonce.clone());
+                let ack = HostActuatorEnvelope::report(
+                    "raven",
+                    &env.session_nonce,
+                    1,
+                    &HostActuatorReport::Welcomed,
+                    &host,
+                )?;
+                client.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
+            }
+            if hub.is_attached("raven") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let session_nonce = session_nonce.expect("attached session nonce");
+        assert!(hub.is_attached("raven"));
+
+        for seq in 2..(2 + MAX_BUFFERED_REPORTS as u64 + 5) {
+            let report = HostActuatorEnvelope::report(
+                "raven",
+                &session_nonce,
+                seq,
+                &HostActuatorReport::Probed { running: true },
+                &host,
+            )?;
+            let _ = client.send(HOST_ACTUATOR_CHANNEL, report.encode()?);
+            hub.service(&anchors, &idunn)?;
+            let _ = client.poll_resends();
+            if let Some(attached) = hub.attached.get("raven") {
+                assert!(attached.reports.len() <= MAX_BUFFERED_REPORTS);
+            }
+        }
+        for _ in 0..50 {
+            hub.service(&anchors, &idunn)?;
+            let _ = client.poll_resends();
+            if !hub.is_attached("raven") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !hub.is_attached("raven"),
+            "peer exceeding MAX_BUFFERED_REPORTS must be disconnected and detached"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn request_detects_same_generation_reconnect_from_new_port() -> Result<()> {
+        let (_temp, idunn, host) = identities()?;
+        let mut hub = HostActuatorHub::bind("127.0.0.1:0".parse()?)?;
+        let hub_addr = hub.local_addr()?;
+        let anchors: BTreeMap<String, ServiceIdentityTrustAnchor> =
+            [("raven".to_string(), host.trust_anchor()?)].into();
+        let hello_bytes = HostActuatorEnvelope::report(
+            "raven",
+            &[],
+            0,
+            &HostActuatorReport::Hello {
+                platform: "test".into(),
+                actuator_version: "0".into(),
+            },
+            &host,
+        )?
+        .encode()?;
+        let make_client = |name: &str| -> Result<cultnet_rs::CultNetRudpSocketTransportConnection> {
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            socket.set_nonblocking(true)?;
+            cultnet_rs::CultNetRudpSocketTransportConnection::new(
+                cultnet_rs::CultNetRudpSocketTransportOptions::client(
+                    name,
+                    socket,
+                    hub_addr,
+                    HOST_ACTUATOR_CONNECTION_ID,
+                ),
+            )
+        };
+
+        // Attach first session (session_generation == 1 on its ephemeral UDP port).
+        let mut first = make_client("first")?;
+        first.connect(hello_bytes.clone())?;
+        for _ in 0..200 {
+            hub.service(&anchors, &idunn)?;
+            first.poll_resends()?;
+            if let Some(frame) = first.receive_once()? {
+                let env = HostActuatorEnvelope::decode(&frame.payload)?;
+                let ack = HostActuatorEnvelope::report(
+                    "raven",
+                    &env.session_nonce,
+                    1,
+                    &HostActuatorReport::Welcomed,
+                    &host,
+                )?;
+                first.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
+            }
+            if hub.is_attached("raven") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let first_gen = hub.attached["raven"].session.session_generation;
+
+        // While a request is in flight on `first` (which never replies), a second
+        // client connects from a new ephemeral port (also session_generation == 1)
+        // and finishes the Welcome handshake.
+        let mut second = make_client("second")?;
+        let reconnect_thread = thread::spawn(move || -> Result<()> {
+            thread::sleep(Duration::from_millis(40));
+            second.connect(hello_bytes)?;
+            for _ in 0..300 {
+                second.poll_resends()?;
+                if let Some(frame) = second.receive_once()? {
+                    let env = HostActuatorEnvelope::decode(&frame.payload)?;
+                    let ack = HostActuatorEnvelope::report(
+                        "raven",
+                        &env.session_nonce,
+                        1,
+                        &HostActuatorReport::Welcomed,
+                        &host,
+                    )?;
+                    second.send(HOST_ACTUATOR_CHANNEL, ack.encode()?)?;
+                    for _ in 0..20 {
+                        let _ = second.poll_resends();
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            bail!("second client did not receive Welcome")
+        });
+
+        let probe = HostActuatorRequest::Probe {
+            prior: HostWorkloadObservation {
+                host: "raven".into(),
+                actuator_identity_id: String::new(),
+                process_id: 0,
+                process_creation_time: 0,
+                session_id: 0,
+                user_sid: String::new(),
+                executable: String::new(),
+                executable_sha256: String::new(),
+                command_line_sha256: String::new(),
+                environment_names: Vec::new(),
+                environment_contract_sha256: String::new(),
+                runtime_bundle: String::new(),
+                runtime_instance_id: String::new(),
+                activation_signer_identity_id: String::new(),
+                activation_signer_public_key: Vec::new(),
+                exit_code: None,
+            },
+        };
+        let started = Instant::now();
+        let err = hub
+            .request("raven", &probe, Duration::from_secs(10), &anchors, &idunn)
+            .unwrap_err();
+        reconnect_thread.join().expect("reconnect thread")?;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "request waited for timeout instead of detecting reconnect: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{err:#}").contains("reconnected while a request was outstanding"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(hub.attached["raven"].session.session_generation, first_gen);
         Ok(())
     }
 }

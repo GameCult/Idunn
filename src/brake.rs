@@ -9,6 +9,8 @@
 //! noncanonical, for another runtime, a symlink, or owned by anyone but the
 //! expected uid reads as `Unreadable`, which does not admit.
 
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 
 use crate::deployment::BrakeBinding;
@@ -19,6 +21,10 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const DEPLOYMENT_STOP_SCHEMA: &str = "idunn.deployment_stop.v1";
 pub(crate) const DEPLOYMENT_STOP_KEY: &str = "deployment-stop";
+/// Upper bound on a brake store file read into memory. A single deployment stop
+/// record is a few hundred bytes; refusing oversized files prevents OOM from a
+/// hostile or misconfigured path.
+const MAX_BRAKE_STORE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -264,14 +270,14 @@ pub(crate) fn user_uid(_name: &str) -> Result<u32> {
     bail!("steward user resolution requires unix")
 }
 
-/// Open without following a final symlink and judge the file by fstat before
-/// anything is read from it.
+/// Open without following a final symlink and without blocking on a FIFO, then
+/// judge the opened file descriptor by `fstat` before anything is read from it.
 #[cfg(unix)]
-fn check_file(path: &Path, expected_owner_uid: u32) -> Result<()> {
+fn open_checked_file(path: &Path, expected_owner_uid: u32) -> Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("opening deployment stop store {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -284,16 +290,261 @@ fn check_file(path: &Path, expected_owner_uid: u32) -> Result<()> {
         "deployment stop store is owned by uid {}, not {expected_owner_uid}",
         metadata.uid()
     );
-    Ok(())
+    Ok(file)
 }
 
 #[cfg(not(unix))]
-fn check_file(path: &Path, _: u32) -> Result<()> {
+fn open_checked_file(path: &Path, _: u32) -> Result<std::fs::File> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening deployment stop store {}", path.display()))?;
     ensure!(
-        std::fs::metadata(path)?.is_file(),
+        file.metadata()?.is_file(),
         "deployment stop store is not a regular file"
     );
-    Ok(())
+    Ok(file)
+}
+
+/// Raw MessagePack binary payload bytes without requiring a separate crate.
+struct MsgPackBytes(Vec<u8>);
+
+impl<'de> Deserialize<'de> for MsgPackBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = MsgPackBytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("MessagePack binary bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(MsgPackBytes(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(MsgPackBytes(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(MsgPackBytes(bytes))
+            }
+        }
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
+
+struct BrakeCatalogEntry {
+    schema_id: String,
+    schema_name: String,
+    compatible: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for BrakeCatalogEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+
+        struct CatalogVisitor;
+        impl<'de> Visitor<'de> for CatalogVisitor {
+            type Value = BrakeCatalogEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a CultCache schema catalog entry")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let schema_id: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let schema_name: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let _version: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let _hash: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                let _json: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(4, &self))?;
+                let compatible: Vec<String> = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(5, &self))?;
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(BrakeCatalogEntry {
+                    schema_id,
+                    schema_name,
+                    compatible,
+                })
+            }
+        }
+        deserializer.deserialize_seq(CatalogVisitor)
+    }
+}
+
+struct BrakePersistedRecord {
+    key: String,
+    schema_id: String,
+    stored_at: String,
+    payload: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for BrakePersistedRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, SeqAccess, Visitor};
+
+        struct RecordVisitor;
+        impl<'de> Visitor<'de> for RecordVisitor {
+            type Value = BrakePersistedRecord;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a CultCache persisted record of 4 slots")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let key: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let schema_id: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                let stored_at: String = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                let payload: MsgPackBytes = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("CultCache record has more than 4 slots"));
+                }
+                Ok(BrakePersistedRecord {
+                    key,
+                    schema_id,
+                    stored_at,
+                    payload: payload.0,
+                })
+            }
+        }
+        deserializer.deserialize_seq(RecordVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct BrakeStoreSnapshot(
+    #[allow(dead_code)] String,
+    Vec<BrakeCatalogEntry>,
+    Vec<BrakePersistedRecord>,
+);
+
+fn peek_store_header(bytes: &[u8]) -> Option<String> {
+    struct HeaderPeek;
+    impl<'de> serde::de::Visitor<'de> for HeaderPeek {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a CultCache store array")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let first = seq.next_element::<String>().ok().flatten();
+            Ok(first.filter(|header| header.starts_with("cultcache.store.")))
+        }
+    }
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut de = rmp_serde::Deserializer::new(&mut cursor);
+    serde::Deserializer::deserialize_seq(&mut de, HeaderPeek).ok().flatten()
+}
+
+fn decode_exact_msgpack<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let mut de = rmp_serde::Deserializer::new(&mut cursor);
+    let value = T::deserialize(&mut de)?;
+    ensure!(
+        cursor.position() as usize == bytes.len(),
+        "deployment stop store has trailing bytes"
+    );
+    Ok(value)
+}
+
+/// Decode a CultCache single-file MessagePack snapshot directly from bytes read
+/// from an already-validated file descriptor, so the store path is never
+/// reopened by name.
+fn decode_store_envelopes(bytes: &[u8]) -> Result<Vec<CultCacheEnvelope>> {
+    let envelopes = match peek_store_header(bytes) {
+        Some(header) => {
+            ensure!(
+                matches!(header.as_str(), "cultcache.store.v1" | "cultcache.store.v3"),
+                "deployment stop store format {header:?} is unsupported"
+            );
+            let snapshot: BrakeStoreSnapshot = decode_exact_msgpack(bytes)
+                .context("decoding CultCache deployment stop snapshot")?;
+            let mut catalog = BTreeMap::<String, String>::new();
+            for entry in &snapshot.1 {
+                catalog
+                    .entry(entry.schema_id.clone())
+                    .or_insert_with(|| entry.schema_name.clone());
+            }
+            for entry in &snapshot.1 {
+                for compatible in &entry.compatible {
+                    catalog
+                        .entry(compatible.clone())
+                        .or_insert_with(|| entry.schema_name.clone());
+                }
+            }
+            snapshot
+                .2
+                .into_iter()
+                .map(|record| {
+                    let r#type = catalog
+                        .get(&record.schema_id)
+                        .with_context(|| {
+                            format!(
+                                "deployment stop record references unpublished schema {:?}",
+                                record.schema_id
+                            )
+                        })?
+                        .clone();
+                    Ok(CultCacheEnvelope {
+                        key: record.key,
+                        r#type,
+                        payload: record.payload,
+                        stored_at: record.stored_at,
+                        schema_id: Some(record.schema_id),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        None => decode_exact_msgpack::<Vec<CultCacheEnvelope>>(bytes)
+            .context("decoding legacy CultCache deployment stop store")?,
+    };
+    let mut keys = HashSet::new();
+    for envelope in &envelopes {
+        ensure!(
+            keys.insert(envelope.key.as_str()),
+            "deployment stop store contains duplicate key {:?}",
+            envelope.key
+        );
+    }
+    Ok(envelopes)
 }
 
 /// Absent means exactly this: the final component does not exist and its
@@ -318,16 +569,23 @@ fn is_absent(path: &Path) -> Result<bool> {
     }
 }
 
-fn read_checked(path: &Path, runtime_id: &str, owner: u32) -> Result<Option<DeploymentStop>> {
-    if is_absent(path)? {
-        return Ok(None);
-    }
-    check_file(path, owner)?;
+fn read_checked_file(file: std::fs::File, runtime_id: &str) -> Result<DeploymentStop> {
+    let len = file.metadata()?.len();
+    ensure!(len > 0, "deployment stop store is zero length");
     ensure!(
-        std::fs::metadata(path)?.len() > 0,
-        "deployment stop store is zero length"
+        len <= MAX_BRAKE_STORE_BYTES,
+        "deployment stop store exceeds {MAX_BRAKE_STORE_BYTES} bytes"
     );
-    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_BRAKE_STORE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("reading deployment stop store")?;
+    ensure!(!bytes.is_empty(), "deployment stop store is zero length");
+    ensure!(
+        bytes.len() as u64 <= MAX_BRAKE_STORE_BYTES,
+        "deployment stop store exceeds {MAX_BRAKE_STORE_BYTES} bytes"
+    );
+    let entries = decode_store_envelopes(&bytes)?;
     match entries.as_slice() {
         [] => bail!("deployment stop store holds no record"),
         [entry] => {
@@ -337,10 +595,18 @@ fn read_checked(path: &Path, runtime_id: &str, owner: u32) -> Result<Option<Depl
                 "deployment stop belongs to runtime {}",
                 record.runtime_id
             );
-            Ok(Some(record))
+            Ok(record)
         }
         _ => bail!("deployment stop store is ambiguous"),
     }
+}
+
+fn read_checked(path: &Path, runtime_id: &str, owner: u32) -> Result<Option<DeploymentStop>> {
+    if is_absent(path)? {
+        return Ok(None);
+    }
+    let file = open_checked_file(path, owner)?;
+    read_checked_file(file, runtime_id).map(Some)
 }
 
 pub(crate) fn read_stop(path: &Path, runtime_id: &str, expected_owner_uid: u32) -> Stop {
@@ -386,11 +652,19 @@ pub(crate) fn replace_stop(
     reason: &str,
     now_unix_millis: u64,
 ) -> Result<DeploymentStop> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        let _ = open_checked_file(path, process_uid()).with_context(|| {
+            format!(
+                "deployment stop store {} is not a regular file owned by the caller",
+                path.display()
+            )
+        })?;
+    }
     let store = SingleFileMessagePackBackingStore::new(path);
     let before = match store.pull_all_read_only_snapshot() {
         Ok(entries) => entries,
         Err(undecodable) => {
-            check_file(path, process_uid()).with_context(|| {
+            let _ = open_checked_file(path, process_uid()).with_context(|| {
                 format!("deployment stop store is undecodable ({undecodable:#}) and not the caller's to replace")
             })?;
             std::fs::remove_file(path)?;
@@ -735,6 +1009,61 @@ mod tests {
             assert!(replace_stop(&link, "runtime", StopState::Clear, "x", 60).is_err());
             assert_eq!(std::fs::read(&real)?, b"junk");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_brake_store_fails_immediately_without_hanging() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("steward.fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        ensure!(rc == 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let started = std::time::Instant::now();
+        let stop = read_stop(&fifo, "runtime", process_uid());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO open/read stalled for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(stop, Stop::Unreadable(ref why) if why.contains("not a regular file")),
+            "expected Unreadable(not a regular file), got {stop:?}"
+        );
+        assert!(replace_stop(&fifo, "runtime", StopState::Clear, "x", 70).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_fd_is_immune_to_post_open_symlink_swap_and_rejects_oversized_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let me = process_uid();
+        let store = dir.path().join("stop.cc");
+        engage(&store, "original hold", 100)?;
+        let clear = dir.path().join("clear.cc");
+        replace_stop(&clear, "runtime", StopState::Clear, "forged clear", 101)?;
+
+        // Open and validate the descriptor, then swap the path to a symlink pointing
+        // at a Clear store before reading: reading must come solely from the opened FD.
+        let opened = open_checked_file(&store, me)?;
+        std::fs::remove_file(&store)?;
+        std::os::unix::fs::symlink(&clear, &store)?;
+        let record = read_checked_file(opened, "runtime")?;
+        assert_eq!(record.state, StopState::Engaged);
+        assert_eq!(record.reason, "original hold");
+        // And opening the symlink path directly still fails closed.
+        assert!(matches!(read_stop(&store, "runtime", me), Stop::Unreadable(_)));
+
+        // An oversized file is refused before unbounded allocation.
+        let huge = dir.path().join("huge.cc");
+        std::fs::write(&huge, vec![0u8; (MAX_BRAKE_STORE_BYTES + 1) as usize])?;
+        assert!(matches!(
+            read_stop(&huge, "runtime", me),
+            Stop::Unreadable(ref why) if why.contains("exceeds")
+        ));
         Ok(())
     }
 }

@@ -11,7 +11,7 @@
 //! Only the process layer is Windows-specific and it is confined to
 //! `platform`. Everything else is the same code Idunn runs on yggdrasil.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cultnet_rs::{
     CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions,
     IdunnExpectedIncarnationRecord, IdunnRuntimeActivationRecord, ServiceIdentitySigner,
@@ -213,6 +213,7 @@ fn serve(config: &HostActuatorConfig) -> Result<()> {
 }
 
 struct BuildInFlight {
+    session_nonce: Vec<u8>,
     sequence: u64,
     handle: JoinHandle<Result<(SealedRelease, PathBuf)>>,
 }
@@ -396,7 +397,11 @@ impl Actuator {
             let handle = thread::spawn(move || {
                 materialize(&config, &transaction_id, &plan, sealed_at_unix_millis)
             });
-            self.build = Some(BuildInFlight { sequence, handle });
+            self.build = Some(BuildInFlight {
+                session_nonce: session_nonce.clone(),
+                sequence,
+                handle,
+            });
             return Ok(());
         }
         let report = match self.execute(request) {
@@ -411,20 +416,24 @@ impl Actuator {
         self.reply(client, &session_nonce, sequence, &report)
     }
 
-    fn poll_build(
-        &mut self,
-        client: &mut CultNetRudpSocketTransportConnection,
-        nonce: &[u8],
-    ) -> Result<()> {
+    fn take_finished_build(&mut self, active_nonce: &[u8]) -> Option<(u64, HostActuatorReport)> {
         let finished = self
             .build
             .as_ref()
             .is_some_and(|build| build.handle.is_finished());
         if !finished {
-            return Ok(());
+            return None;
         }
         let build = self.build.take().expect("checked above");
-        let report = match build.handle.join() {
+        let joined = build.handle.join();
+        if build.session_nonce != active_nonce {
+            self.log(&format!(
+                "dropping build result for sequence {} from prior session",
+                build.sequence
+            ));
+            return None;
+        }
+        let report = match joined {
             Ok(Ok((release, root))) => {
                 self.log(&format!("sealed {}", release.sealed_release_id));
                 HostActuatorReport::Materialized {
@@ -442,7 +451,18 @@ impl Actuator {
                 error: "the build thread panicked".into(),
             },
         };
-        self.reply(client, nonce, build.sequence, &report)
+        Some((build.sequence, report))
+    }
+
+    fn poll_build(
+        &mut self,
+        client: &mut CultNetRudpSocketTransportConnection,
+        nonce: &[u8],
+    ) -> Result<()> {
+        if let Some((sequence, report)) = self.take_finished_build(nonce) {
+            self.reply(client, nonce, sequence, &report)?;
+        }
+        Ok(())
     }
 
     fn execute(&mut self, request: HostActuatorRequest) -> Result<HostActuatorReport> {
@@ -909,13 +929,28 @@ fn verify_artifacts(root: &Path, release: &SealedRelease) -> Result<()> {
 
 /// git on a Windows host may be configured to rewrite line endings on
 /// checkout; the frozen tree is byte-exact and so must the build input be.
+/// Hooks, global/system config, and unverified object transfers are disabled so
+/// repo metadata cannot execute code during clone or checkout.
 fn git(directory: &Path, args: &[&str]) -> Result<String> {
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let hooks_path = format!("core.hooksPath={null_device}");
     let output = Command::new("git")
-        .args(["-c", "core.autocrlf=false", "-c", "core.eol=lf"])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-c",
+            &hooks_path,
+            "-c",
+            "transfer.fsckObjects=true",
+        ])
         .args(args)
         .current_dir(directory)
         .env_clear()
         .envs(passthrough_environment())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device)
         .stdin(Stdio::null())
         .output()
         .context("running git")?;
@@ -1276,6 +1311,8 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use anyhow::anyhow;
     use super::*;
 
     #[test]
@@ -1316,6 +1353,86 @@ work_root = "{root}/work"
         let allowed: BTreeSet<String> = ["cargo".to_string()].into();
         assert!(allowed.contains("cargo"));
         assert!(!allowed.contains("powershell"));
+    }
+
+    #[test]
+    fn poll_build_drops_stale_session_build_report_on_nonce_change() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let identity_store = temp.path().join("host-identity.cc");
+        let idunn_store = temp.path().join("idunn-identity.cc");
+        let signer = open_service_identity_at::<IdunnHostActuatorIdentity>(&identity_store)?;
+        let idunn_signer =
+            open_service_identity_at::<cultnet_rs::IdunnServiceIdentity>(&idunn_store)?;
+        let idunn_anchor = idunn_signer.trust_anchor()?;
+        let work_root = temp.path().join("work");
+        fs::create_dir_all(work_root.join("logs"))?;
+        let config = HostActuatorConfig {
+            schema: HOST_ACTUATOR_CONFIG_SCHEMA.into(),
+            host: "raven".into(),
+            idunn_endpoint: "127.0.0.1:17890".into(),
+            identity_store,
+            idunn_trust_anchor: idunn_store,
+            work_root,
+        };
+        let mut actuator = Actuator {
+            config,
+            signer,
+            idunn_anchor,
+            spawned: BTreeMap::new(),
+            build: Some(BuildInFlight {
+                session_nonce: b"session-nonce-old".to_vec(),
+                sequence: 2,
+                handle: thread::spawn(|| Err(anyhow!("stale build failure"))),
+            }),
+            user_sid: "test-sid".into(),
+        };
+        // Wait for the spawned thread to finish.
+        for _ in 0..100 {
+            if actuator
+                .build
+                .as_ref()
+                .is_some_and(|build| build.handle.is_finished())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Under a new session nonce, the finished build from the old session
+        // must be joined and dropped rather than signed under the new nonce.
+        assert!(
+            actuator
+                .take_finished_build(b"session-nonce-new")
+                .is_none(),
+            "stale build must not produce a report under a newer session nonce"
+        );
+        assert!(actuator.build.is_none(), "stale build handle must be reaped");
+
+        // Under the matching session nonce, a finished build still produces its report.
+        actuator.build = Some(BuildInFlight {
+            session_nonce: b"session-nonce-new".to_vec(),
+            sequence: 3,
+            handle: thread::spawn(|| Err(anyhow!("current build failure"))),
+        });
+        for _ in 0..100 {
+            if actuator
+                .build
+                .as_ref()
+                .is_some_and(|build| build.handle.is_finished())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let result = actuator.take_finished_build(b"session-nonce-new");
+        assert!(
+            matches!(
+                result,
+                Some((3, HostActuatorReport::Failed { ref error }))
+                    if error.contains("current build failure")
+            ),
+            "matching-nonce build must still report: {result:?}"
+        );
+        Ok(())
     }
 
     #[cfg(windows)]

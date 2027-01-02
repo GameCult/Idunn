@@ -24,22 +24,28 @@ cd Idunn
 cargo build --release
 ```
 
-Two binaries land in `target/release/`:
+Four binaries land in `target/release/`:
 
 | Binary | Purpose |
 |---|---|
-| `idunn` | the daemon — keepalive supervision, deployment actuation, health |
+| `idunn` | the daemon & CLI — keepalive supervision, deployment actuation, health, and steward orders |
 | `idunn-provision` | operator tooling — brake status, identity enrolment, provisioning |
+| `idunn-host` | remote host actuator — executes runner and workload steps on a target host (including Windows) |
+| `idunn-launch` | presence launcher — wraps an upstream daemon to answer Idunn's challenge, manage leases, and sign presence |
 
-Idunn's CLI is **declarative**. There are five commands and no imperative
-escape hatch — you cannot hand it a shell string to run:
+Idunn's CLI is **declarative**. Every subcommand is typed and there is no
+imperative escape hatch — you cannot hand it a shell string to run:
 
 ```bash
 idunn serve    [runtime options]                      # the control plane
 idunn up       <service|profile:name> [--no-wait]     # request a deployment
+idunn rollback <service> [--no-wait]                  # roll a static release back to the prior flip
 idunn status   [--command ID]                         # read what happened
-idunn cancel   <command-id>                           # cancel a pending command
+idunn cancel   <command-id>                           # cancel a pending or held command
+idunn expire   <command-id>                           # expire a stalled command
 idunn validate --recipe PATH [--binding PATH]         # offline admission check
+idunn orders   serve [order options]                  # the steward orders daemon
+idunn order    <package-install|unit|deploy|show|list> # submit or inspect a steward order
 ```
 
 A test, `cli_exposes_only_declarative_commands`, asserts that
@@ -297,20 +303,24 @@ the all-seer's view, not Idunn's contract, and the two sets do not overlap.
 
 ## Running as a service
 
-[`deploy/`](deploy/) carries a worked systemd installation:
+[`deploy/`](deploy/) carries the worked systemd installation:
 
 | File | |
 |---|---|
-| `idunn-yggdrasil.service` | the unit |
-| `idunn-yggdrasil` | operator wrapper |
-| `idunn-yggdrasil.sudoers` | the narrow sudo grant the wrapper needs |
+| `deploy/idunn-yggdrasil.service` | the control-plane and daemon-survival unit |
+| `deploy/idunn-orders.service` | the steward orders unit (`idunn orders serve`) |
+| `deploy/legacy/` | the previous generation's wrapper, sudoers, and shell actuator (retired) |
 
-The unit runs as root under `ProtectSystem=full`,
-`ProtectHome=yes`, `PrivateTmp=yes`. `ReadWritePaths` contains Idunn's own state,
-the build root, and only the runtime, state, and release roots explicitly
-granted to each managed target. The operator anchor, bindings, and Odin's
-correlation store remain read-only. Idunn admits against operator authority —
-it does not author it.
+`idunn-yggdrasil.service` runs as root under `ProtectSystem=strict`,
+`ProtectHome=yes`, `PrivateTmp=yes`, and `InaccessiblePaths=/var/lib/gamecult/idunn-orders`.
+`ReadWritePaths` contains Idunn's own state (`/var/lib/gamecult/idunn`, with its
+signing identity isolated inside `/var/lib/gamecult/idunn/identity`), the build
+root, and only the runtime, state, and release roots explicitly granted to each
+managed target. `/etc/gamecult/idunn` (bindings, `steward.toml`, `matrix-token`,
+and the Odin trust anchor) stays read-only: Idunn admits against operator
+authority and never writes it. `idunn-orders.service` masks
+`/var/lib/gamecult/idunn/identity`, `sources/`, and `staging/` with
+`InaccessiblePaths=`.
 
 Note `Wants=docker.service`, not `Requires=`. Only the build step is
 containerized; warm, fence, promote, drain and restart run on systemd, and

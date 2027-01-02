@@ -824,6 +824,22 @@ impl RouteBinding {
             .transpose()
     }
 
+    /// The member listener's inclusive private port range, when the route has one.
+    pub(crate) fn member_private_port_range(&self) -> Result<Option<(u16, u16)>> {
+        let Some(member) = self.member.as_ref() else {
+            return Ok(None);
+        };
+        let width = self
+            .private_port_end
+            .checked_sub(self.private_port_start)
+            .context("route private port range is inverted")?;
+        let end = member
+            .private_port_start
+            .checked_add(width)
+            .context("member private port range overflows")?;
+        Ok(Some((member.private_port_start, end)))
+    }
+
     /// The private port the workload binds for members when its presence
     /// candidate is `candidate_port`. Derived, never stored: the member range
     /// is the private range shifted to the member start.
@@ -1687,6 +1703,22 @@ impl OperatorBinding {
                     member_end < route.private_port_start
                         || member.private_port_start > route.private_port_end,
                     "member private port range overlaps the route's private range"
+                );
+                ensure!(
+                    stable.0 != private_host
+                        || !(member.private_port_start..=member_end).contains(&stable.1),
+                    "route stable endpoint overlaps its member private port range"
+                );
+                ensure!(
+                    member_stable.0 != private_host
+                        || !(route.private_port_start..=route.private_port_end)
+                            .contains(&member_stable.1),
+                    "member stable endpoint overlaps the route's private port range"
+                );
+                ensure!(
+                    member_stable.0 != private_host
+                        || !(member.private_port_start..=member_end).contains(&member_stable.1),
+                    "member stable endpoint overlaps its own member private port range"
                 );
             }
             require_absolute_path(&route.config_path, "route config")?;

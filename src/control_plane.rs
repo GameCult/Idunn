@@ -42,10 +42,10 @@ use crate::deployment_plan::{
 use crate::drivers::{
     ChallengeFailure, CultCacheTopologyDriver, CultCacheWriteLeaseDriver, DockerRunnerDriver, FilesystemStaticRelease,
     FlipRefused, FrozenSourceReceipt, GitSourceDriver, InstalledReleaseObservation, IsolationEvidence, NginxRouteDriver,
-    LockContended, ProcessIdentity, RouteActuation, RouteActuationGate, RouteActuationRefused, RouteActuators,
+    LockContended, ProcessIdentity, RebuiltTopologyIncarnation, RouteActuation, RouteActuationGate, RouteActuationRefused, RouteActuators,
     RouteObservation, RoutePreflightReceipt, RunnerPort, RunnerStepFailure, SourcePort,
     StaticFlip, StaticReleasePort, SystemdTransientWorkloadDriver, TopologyPort, WorkloadObservation, WorkloadPort,
-    WriteLeasePort, ensure_traversable_dir, require_sha256_id,
+    WriteLeasePort, ensure_private_dir, ensure_traversable_dir, nginx_identifier, publish_file_mode, require_sha256_id,
 };
 use crate::incident::{CloseReason, IncidentCondition, IncidentStore, render_incidents};
 use crate::runner_evidence::{
@@ -2307,6 +2307,25 @@ impl DeploymentTransaction {
             .is_some_and(|(_, binding)| binding.rollout.strategy == RolloutStrategy::StopThenStart)
     }
 
+    /// Deterministic transaction key derived from `(command_id, ordinal)` so
+    /// `idunn cancel` (which creates an ordinal-0 rejection) and `freeze_command`
+    /// / `freeze_rollback` (which create ordinal-0..N transactions) contend on
+    /// the exact same CultCache transaction key and cannot both succeed.
+    fn deterministic_id(command_id: &str, ordinal: u32) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"idunn.deployment_transaction_id.v1\0");
+        hasher.update(command_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(ordinal.to_be_bytes());
+        let digest = hasher.finalize();
+        let mut id = String::from("tx-");
+        for byte in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut id, "{byte:02x}");
+        }
+        id
+    }
+
     fn new(
         command: &DeploymentCommand,
         target: String,
@@ -2316,7 +2335,7 @@ impl DeploymentTransaction {
     ) -> Result<Self> {
         let transaction = Self {
             schema_version: DEPLOYMENT_TRANSACTION_SCHEMA.into(),
-            transaction_id: format!("tx-{}", Uuid::new_v4()),
+            transaction_id: Self::deterministic_id(&command.command_id, ordinal),
             command_id: command.command_id.clone(),
             command_kind: command.kind,
             target,
@@ -3368,7 +3387,7 @@ impl Default for RuntimeOptions {
             ),
             odin_trust_anchor: PathBuf::from("/etc/gamecult/idunn/odin-topology-anchor.cc"),
             idunn_identity_store: PathBuf::from(
-                "/var/lib/gamecult/idunn/idunn-service-identity.cc",
+                "/var/lib/gamecult/idunn/identity/idunn-service-identity.cc",
             ),
             source_identity: None,
             topology_maximum_age_millis: DEFAULT_TOPOLOGY_MAXIMUM_AGE_MILLIS,
@@ -3777,6 +3796,10 @@ fn cancel(store_path: &Path, command_id: &str, requested_by: &str) -> Result<()>
         println!("{command_id} cancellation requested; Idunn is performing exact candidate cleanup");
         return Ok(());
     }
+    ensure!(
+        snapshot.transaction_for_command(command_id).is_empty(),
+        "deployment command already has a terminal transaction"
+    );
     let now = now_millis()?;
     let refusal = DeploymentTransaction::rejected(
         &command.value,
@@ -4094,10 +4117,13 @@ impl ControlSnapshot {
             .filter(move |stored| stored.value.target == target)
     }
 
-    /// The candidate ports taken by admitted generations and by transactions
-    /// that are live or still draining; a finished one has released its port.
+    /// The candidate ports (including derived member ports) taken by admitted
+    /// generations and by transactions that are live or still draining; a
+    /// finished one has released its ports.
     fn candidate_ports_in_use(&self) -> BTreeSet<u16> {
-        self.admitted
+        let mut ports = BTreeSet::new();
+        for plan in self
+            .admitted
             .iter()
             .map(|stored| &stored.value.plan)
             .chain(
@@ -4106,8 +4132,18 @@ impl ControlSnapshot {
                     .filter(|stored| stored.value.is_live() || stored.value.drains_incumbent())
                     .filter_map(|stored| stored.value.plan.as_ref()),
             )
-            .filter_map(|plan| plan.candidate_port)
-            .collect()
+        {
+            if let Some(port) = plan.candidate_port {
+                ports.insert(port);
+                if let Ok((_, binding)) = plan.parsed_inputs()
+                    && let Some(route) = binding.route.as_ref()
+                    && let Ok(Some(member_port)) = route.member_candidate_port(port)
+                {
+                    ports.insert(member_port);
+                }
+            }
+        }
+        ports
     }
 
     fn supervision_for(&self, target: &str) -> Option<&Stored<TargetSupervision>> {
@@ -4876,17 +4912,38 @@ fn history_store_path(state_store: &Path) -> PathBuf {
 /// compare-and-swap on the exact envelope archived, so a transaction that
 /// changed underneath us is left alone rather than dropped.
 fn archive_terminal_transaction(state_store: &Path, envelope: &CultCacheEnvelope) -> Result<()> {
-    SingleFileMessagePackBackingStore::new(&history_store_path(state_store))
+    let history = SingleFileMessagePackBackingStore::new(&history_store_path(state_store));
+    let control = SingleFileMessagePackBackingStore::new(state_store);
+    history
         .insert_entry_if_absent(envelope.clone())
         .context("archiving a finished transaction to history")?;
-    SingleFileMessagePackBackingStore::new(state_store)
+    // When this is the command's last resident transaction, archive the command
+    // to history first and delete both `[tx, cmd]` in ONE atomic control.cc
+    // write so there is never an intermediate state where `cmd` sits resident
+    // with zero transactions (which would let a concurrent freeze re-create
+    // ordinal-0 after cancel).
+    let transaction = read_transaction_record(envelope)?;
+    let snapshot = ControlSnapshot::read(state_store)?;
+    let command_txs = snapshot.transaction_for_command(&transaction.command_id);
+    let command = snapshot
+        .commands
+        .iter()
+        .find(|stored| stored.value.command_id == transaction.command_id);
+    if command_txs.len() == 1
+        && command_txs[0].transaction_id == transaction.transaction_id
+        && let Some(command) = command
+    {
+        history
+            .insert_entry_if_absent(command.envelope.clone())
+            .context("archiving a consumed command to history")?;
+        control
+            .delete_batch_if_unchanged(&[envelope.clone(), command.envelope.clone()])
+            .context("retiring a finished transaction and consumed command from the control store")?;
+        return Ok(());
+    }
+    control
         .delete_batch_if_unchanged(std::slice::from_ref(envelope))
         .context("retiring a finished transaction from the control store")?;
-    // The command goes with its last transaction. A command is consumed by
-    // being frozen once; left resident after its transaction retired, it read
-    // as queued again and was frozen again on the next tick, which is how one
-    // `idunn up` became an unbounded series of deployment attempts.
-    let transaction = read_transaction_record(envelope)?;
     let snapshot = ControlSnapshot::read(state_store)?;
     if !snapshot
         .transaction_for_command(&transaction.command_id)
@@ -4899,10 +4956,10 @@ fn archive_terminal_transaction(state_store: &Path, envelope: &CultCacheEnvelope
         .iter()
         .find(|stored| stored.value.command_id == transaction.command_id)
     {
-        SingleFileMessagePackBackingStore::new(&history_store_path(state_store))
+        history
             .insert_entry_if_absent(command.envelope.clone())
             .context("archiving a consumed command to history")?;
-        SingleFileMessagePackBackingStore::new(state_store)
+        control
             .delete_batch_if_unchanged(std::slice::from_ref(&command.envelope))
             .context("retiring a consumed command from the control store")?;
     }
@@ -5207,17 +5264,42 @@ fn validate_route_bindings(bindings: &BTreeMap<String, LoadedBinding>) -> Result
 }
 
 fn validate_route_binding_set(routes: &[(&str, &RouteBinding)]) -> Result<()> {
-    for (index, (target, route)) in routes.iter().enumerate() {
-        let (stable_host, stable_port) = route.stable_socket()?;
+    let route_endpoints = |route: &RouteBinding| -> Result<(
+        Vec<(std::net::IpAddr, u16)>,
+        std::net::IpAddr,
+        Vec<(u16, u16)>,
+        Vec<String>,
+    )> {
+        let mut stables = vec![route.stable_socket()?];
+        if let Some(member_stable) = route.member_stable_socket()? {
+            stables.push(member_stable);
+        }
         let private_host = route
             .private_host
             .parse::<std::net::IpAddr>()
             .context("validated route private host stopped being an IP address")?;
-        ensure!(
-            stable_host != private_host
-                || !(route.private_port_start..=route.private_port_end).contains(&stable_port),
-            "route {target} stable socket overlaps its candidate port range"
-        );
+        let mut ranges = vec![(route.private_port_start, route.private_port_end)];
+        if let Some(member_range) = route.member_private_port_range()? {
+            ranges.push(member_range);
+        }
+        let upstream = nginx_identifier(&route.route_id)?;
+        let mut upstreams = vec![upstream.clone()];
+        if route.member.is_some() {
+            upstreams.push(format!("{upstream}_member"));
+        }
+        Ok((stables, private_host, ranges, upstreams))
+    };
+
+    for (index, (target, route)) in routes.iter().enumerate() {
+        let (stables, private_host, ranges, upstreams) = route_endpoints(route)?;
+        for &(stable_host, stable_port) in &stables {
+            for &(start, end) in &ranges {
+                ensure!(
+                    stable_host != private_host || !(start..=end).contains(&stable_port),
+                    "route {target} stable socket {stable_host}:{stable_port} overlaps its private port range {start}..={end}"
+                );
+            }
+        }
 
         for (other_target, other) in &routes[index + 1..] {
             ensure!(
@@ -5230,38 +5312,52 @@ fn validate_route_binding_set(routes: &[(&str, &RouteBinding)]) -> Result<()> {
                 "route fragment {} is shared by targets {target} and {other_target}",
                 route.config_path.display()
             );
-            let other_stable = other.stable_socket()?;
-            ensure!(
-                route.driver != other.driver || (stable_host, stable_port) != other_stable,
-                "stable route socket {}:{} is shared by targets {target} and {other_target}",
-                stable_host,
-                stable_port
-            );
+            let (other_stables, other_private_host, other_ranges, other_upstreams) =
+                route_endpoints(other)?;
+            for name in &upstreams {
+                ensure!(
+                    !other_upstreams.contains(name),
+                    "nginx upstream {name} collides between targets {target} and {other_target}"
+                );
+            }
             if route.driver != other.driver {
                 continue;
             }
-            let other_private_host = other
-                .private_host
-                .parse::<std::net::IpAddr>()
-                .context("validated route private host stopped being an IP address")?;
-            let ranges_overlap = route.private_host == other.private_host
-                && route.private_port_start <= other.private_port_end
-                && other.private_port_start <= route.private_port_end;
-            ensure!(
-                !ranges_overlap,
-                "candidate port ranges overlap for targets {target} and {other_target}"
-            );
-            ensure!(
-                stable_host != other_private_host
-                    || !(other.private_port_start..=other.private_port_end).contains(&stable_port),
-                "stable route socket for {target} overlaps {other_target}'s candidate range"
-            );
-            ensure!(
-                other_stable.0 != private_host
-                    || !(route.private_port_start..=route.private_port_end)
-                        .contains(&other_stable.1),
-                "stable route socket for {other_target} overlaps {target}'s candidate range"
-            );
+            for &stable in &stables {
+                ensure!(
+                    !other_stables.contains(&stable),
+                    "stable route socket {}:{} is shared by targets {target} and {other_target}",
+                    stable.0,
+                    stable.1
+                );
+            }
+            if route.private_host == other.private_host {
+                for &(start, end) in &ranges {
+                    for &(other_start, other_end) in &other_ranges {
+                        ensure!(
+                            !(start <= other_end && other_start <= end),
+                            "candidate port ranges overlap for targets {target} and {other_target}"
+                        );
+                    }
+                }
+            }
+            for &(stable_host, stable_port) in &stables {
+                for &(other_start, other_end) in &other_ranges {
+                    ensure!(
+                        stable_host != other_private_host
+                            || !(other_start..=other_end).contains(&stable_port),
+                        "stable route socket for {target} overlaps {other_target}'s candidate range"
+                    );
+                }
+            }
+            for &(other_host, other_port) in &other_stables {
+                for &(start, end) in &ranges {
+                    ensure!(
+                        other_host != private_host || !(start..=end).contains(&other_port),
+                        "stable route socket for {other_target} overlaps {target}'s candidate range"
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -5357,8 +5453,8 @@ fn poll_submitted_command(store_path: &Path, command_id: &str) -> Result<Option<
         .iter()
         .any(|stored| stored.value.command_id == command_id);
     let resident = snapshot.transaction_for_command(command_id);
-    let need_history =
-        !resident_command || resident.is_empty() || resident.iter().all(|value| value.is_terminal());
+    let need_history = !resident_command
+        || (!resident.is_empty() && resident.iter().all(|value| value.is_terminal()));
     let (archived_commands, archived) = if need_history {
         read_history_for_poll(store_path)?
     } else {
@@ -6629,6 +6725,83 @@ impl Engine {
         }
     }
 
+    /// Quarantine a corrupt `topology.cc` (which is a derived projection of
+    /// authoritative `control.cc`) and re-project all admitted generations and
+    /// active transactions so corruption can never permanently halt continuity.
+    fn rebuild_topology_if_corrupt(&self, snapshot: &ControlSnapshot) -> Result<bool> {
+        let topology = self.topology();
+        let Some(quarantined) = topology.quarantine_corrupt_store()? else {
+            return Ok(false);
+        };
+        let mut anchors: Vec<ServiceIdentityTrustAnchor> = Vec::new();
+        let mut entries: Vec<(
+            &IdunnExpectedIncarnationRecord,
+            usize,
+            Option<&IdunnRuntimeActivationRecord>,
+            Option<&IdunnProcessWriteLeaseRecord>,
+        )> = Vec::new();
+        for generation in &snapshot.admitted {
+            match self.provider_anchor_for_plan(&generation.value.plan) {
+                Ok(anchor) => {
+                    let idx = anchors.len();
+                    anchors.push(anchor);
+                    entries.push((
+                        &generation.value.expected,
+                        idx,
+                        Some(&generation.value.activation),
+                        generation.value.leasing.lease(),
+                    ));
+                }
+                Err(error) => eprintln!(
+                    "Idunn skipped admitted {} during topology rebuild because its provider anchor could not be read: {error:#}",
+                    generation.value.target
+                ),
+            }
+        }
+        for stored in &snapshot.transactions {
+            let tx = &stored.value;
+            if tx.is_terminal() || tx.expected_publication_sha256.is_none() {
+                continue;
+            }
+            let (Some(expected), Some(plan)) = (&tx.expected, &tx.plan) else {
+                continue;
+            };
+            match self.provider_anchor_for_plan(plan) {
+                Ok(anchor) => {
+                    let idx = anchors.len();
+                    anchors.push(anchor);
+                    let activation = tx
+                        .activation_publication_sha256
+                        .is_some()
+                        .then_some(tx.activation.as_ref())
+                        .flatten();
+                    let lease = tx.leasing.as_ref().and_then(LeasingEvidence::issued_lease);
+                    entries.push((expected, idx, activation, lease));
+                }
+                Err(error) => eprintln!(
+                    "Idunn skipped live transaction {} during topology rebuild because its provider anchor could not be read: {error:#}",
+                    tx.transaction_id
+                ),
+            }
+        }
+        let incarnations: Vec<RebuiltTopologyIncarnation<'_>> = entries
+            .into_iter()
+            .map(|(expected, idx, activation, lease)| RebuiltTopologyIncarnation {
+                expected,
+                provider_anchor: &anchors[idx],
+                activation,
+                lease,
+            })
+            .collect();
+        topology.write_rebuilt_snapshot(&incarnations)?;
+        eprintln!(
+            "Idunn quarantined corrupt topology store to {} and rebuilt {} incarnation(s) from control.cc",
+            quarantined.display(),
+            incarnations.len()
+        );
+        Ok(true)
+    }
+
     /// Once at boot: demote the activation a failed continuity left standing,
     /// where the projection still names exactly the activation that failed
     /// transaction issued. A continuity abort before the single resolution
@@ -6727,6 +6900,18 @@ fn boot(options: RuntimeOptions) -> Result<(ProcessLock, Engine)> {
         fs::create_dir_all(directory)
             .with_context(|| format!("creating Idunn directory {}", directory.display()))?;
     }
+    if let Some(identity_dir) = options
+        .idunn_identity_store
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_private_dir(identity_dir).with_context(|| {
+            format!(
+                "creating private Idunn identity directory {}",
+                identity_dir.display()
+            )
+        })?;
+    }
     for path in [&options.topology_store, &options.incident_store] {
         let parent = path
             .parent()
@@ -6750,8 +6935,18 @@ fn boot(options: RuntimeOptions) -> Result<(ProcessLock, Engine)> {
     }
     ControlSnapshot::read(&options.state_store).context("validating all Idunn records")?;
     let engine = Engine::open(options)?;
-    engine.validate_durable_authority(&ControlSnapshot::read(&engine.options.state_store)?)?;
+    let boot_snapshot = ControlSnapshot::read(&engine.options.state_store)?;
+    engine.validate_durable_authority(&boot_snapshot)?;
     engine.boot_lift();
+    if let Err(error) = engine.rebuild_topology_if_corrupt(&ControlSnapshot::read(
+        &engine.options.state_store,
+    )?) {
+        eprintln!("Idunn boot topology rebuild failed: {error:#}");
+    }
+    // Re-apply 0644 on published projection stores at every boot so a crash
+    // between atomic rename and publish_file_mode never leaves 0640 behind.
+    publish_file_mode(&engine.options.topology_store)?;
+    publish_file_mode(&engine.options.incident_store)?;
     match engine.reconcile_failed_continuity_projections() {
         Ok(outcome) => {
             for transaction_id in &outcome.demoted {
@@ -7209,19 +7404,23 @@ impl Engine {
             Err(error) => {
                 let now = now_millis()?;
                 let rejected = DeploymentTransaction::rejected(&command.value, error, now)?;
-                ensure!(
-                    SingleFileMessagePackBackingStore::new(&self.options.state_store)
-                        .compare_exchange(
-                            &[CultCacheExpectedEnvelope {
+                let exchanged = SingleFileMessagePackBackingStore::new(&self.options.state_store)
+                    .compare_exchange(
+                        &[
+                            CultCacheExpectedEnvelope {
+                                r#type: DeploymentCommand::TYPE.into(),
+                                key: command.value.command_id.clone(),
+                                current: Some(command.envelope.clone()),
+                            },
+                            CultCacheExpectedEnvelope {
                                 r#type: DeploymentTransaction::TYPE.into(),
                                 key: rejected.transaction_id.clone(),
                                 current: None,
-                            }],
-                            &[transaction_envelope(&rejected, now)?],
-                        )?,
-                    "bad selector changed before refusal was recorded"
-                );
-                return Ok(true);
+                            },
+                        ],
+                        &[transaction_envelope(&rejected, now)?],
+                    )?;
+                return Ok(exchanged);
             }
         };
         let busy = snapshot
@@ -7249,24 +7448,24 @@ impl Engine {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let expected = transactions
-            .iter()
-            .map(|transaction| CultCacheExpectedEnvelope {
-                r#type: DeploymentTransaction::TYPE.into(),
-                key: transaction.transaction_id.clone(),
-                current: None,
-            })
-            .collect::<Vec<_>>();
+        let mut expected = Vec::with_capacity(transactions.len() + 1);
+        expected.push(CultCacheExpectedEnvelope {
+            r#type: DeploymentCommand::TYPE.into(),
+            key: command.value.command_id.clone(),
+            current: Some(command.envelope.clone()),
+        });
+        expected.extend(transactions.iter().map(|transaction| CultCacheExpectedEnvelope {
+            r#type: DeploymentTransaction::TYPE.into(),
+            key: transaction.transaction_id.clone(),
+            current: None,
+        }));
         let next = transactions
             .iter()
             .map(|transaction| transaction_envelope(transaction, now))
             .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            SingleFileMessagePackBackingStore::new(&self.options.state_store)
-                .compare_exchange(&expected, &next)?,
-            "queued command lost its ordered transaction creation CAS"
-        );
-        Ok(true)
+        let exchanged = SingleFileMessagePackBackingStore::new(&self.options.state_store)
+            .compare_exchange(&expected, &next)?;
+        Ok(exchanged)
     }
 
     /// Freeze a rollback command into its one transaction, or record why it
@@ -7292,18 +7491,23 @@ impl Engine {
             Ok(prior) => DeploymentTransaction::from_rollback(&command.value, &prior, now)?,
             Err(error) => DeploymentTransaction::rejected(&command.value, error, now)?,
         };
-        ensure!(
-            SingleFileMessagePackBackingStore::new(&self.options.state_store).compare_exchange(
-                &[CultCacheExpectedEnvelope {
-                    r#type: DeploymentTransaction::TYPE.into(),
-                    key: transaction.transaction_id.clone(),
-                    current: None,
-                }],
+        let exchanged = SingleFileMessagePackBackingStore::new(&self.options.state_store)
+            .compare_exchange(
+                &[
+                    CultCacheExpectedEnvelope {
+                        r#type: DeploymentCommand::TYPE.into(),
+                        key: command.value.command_id.clone(),
+                        current: Some(command.envelope.clone()),
+                    },
+                    CultCacheExpectedEnvelope {
+                        r#type: DeploymentTransaction::TYPE.into(),
+                        key: transaction.transaction_id.clone(),
+                        current: None,
+                    },
+                ],
                 &[transaction_envelope(&transaction, now)?],
-            )?,
-            "rollback command lost its transaction creation CAS"
-        );
-        Ok(true)
+            )?;
+        Ok(exchanged)
     }
 
     /// The transaction that flipped the release before the newest one, when the
@@ -7729,6 +7933,7 @@ impl Engine {
             // leaves, and let the restart publish its own activation once it is
             // observed.
             let demotion = (|| -> Result<()> {
+                let _ = self.rebuild_topology_if_corrupt(&snapshot)?;
                 let topology = self.topology();
                 let provider_anchor = self.provider_anchor_for_plan(&current.value.plan)?;
                 if !topology.projected_activation_is_present(&current.value.expected)? {
@@ -9531,7 +9736,14 @@ impl Engine {
         };
         let used = ControlSnapshot::read(&self.options.state_store)?.candidate_ports_in_use();
         (route.private_port_start..=route.private_port_end)
-            .find(|port| !used.contains(port))
+            .find(|port| {
+                !used.contains(port)
+                    && route
+                        .member_candidate_port(*port)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|member_port| !used.contains(&member_port))
+            })
             .map(Some)
             .context("no private candidate port remains in the operator range")
     }
@@ -28433,6 +28645,204 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         assert!(
             one.contains(&format!("    incident operator-required opened-at {now}")),
             "{one}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_and_freeze_command_are_mutually_exclusive_in_both_orders() -> Result<()> {
+        // Interleaving A: Engine reads snapshot containing queued cmd, then `cancel`
+        // wins and retires cmd before `freeze_command` runs. `freeze_command` must
+        // lose its CAS cleanly and leave zero orphan transactions in control.cc.
+        let world_a = EngineFixture::new()?;
+        let cmd_a = "up-race-cancel-first";
+        commit_deployment_command(
+            &world_a.state_store,
+            CommandKind::Deploy,
+            cmd_a,
+            "service",
+            "operator",
+        )?;
+        let stale_snapshot = ControlSnapshot::read(&world_a.state_store)?;
+        let stale_cmd = stale_snapshot
+            .commands
+            .iter()
+            .find(|c| c.value.command_id == cmd_a)
+            .cloned()
+            .context("queued command missing")?;
+
+        cancel(&world_a.state_store, cmd_a, "operator")?;
+        let frozen = world_a.engine.freeze_command(&stale_snapshot, &stale_cmd)?;
+        assert!(!frozen, "freeze_command must lose CAS after cancel retired cmd");
+        let after_a = ControlSnapshot::read(&world_a.state_store)?;
+        assert!(after_a.transactions.is_empty(), "no orphan tx may exist in control.cc");
+        assert!(after_a.commands.is_empty(), "cancelled command must remain retired");
+
+        // Interleaving B: `cancel` observes queued cmd (simulated via its exact CAS),
+        // then `freeze_command` wins first and writes ordinal-0 tx. `cancel`'s pre-freeze
+        // CAS must fail cleanly instead of reporting cancelled while the deploy runs.
+        let world_b = EngineFixture::new()?;
+        let cmd_b = "up-race-freeze-first";
+        commit_deployment_command(
+            &world_b.state_store,
+            CommandKind::Deploy,
+            cmd_b,
+            "service",
+            "operator",
+        )?;
+        let before_freeze = ControlSnapshot::read(&world_b.state_store)?;
+        let queued_cmd = before_freeze
+            .commands
+            .iter()
+            .find(|c| c.value.command_id == cmd_b)
+            .cloned()
+            .context("queued command missing")?;
+        assert!(world_b.engine.freeze_command(&before_freeze, &queued_cmd)?);
+
+        // A racing `cancel` that read `before_freeze` tries to commit its pre-freeze
+        // rejection against the deterministic ordinal-0 transaction key.
+        let now = now_millis()?;
+        let refusal = DeploymentTransaction::rejected(
+            &queued_cmd.value,
+            anyhow!("cancelled by operator before freezing"),
+            now,
+        )?;
+        let envelope = transaction_envelope(&refusal, now)?;
+        let cancel_cas_won = SingleFileMessagePackBackingStore::new(&world_b.state_store)
+            .compare_exchange(
+                &[
+                    CultCacheExpectedEnvelope {
+                        r#type: DeploymentCommand::TYPE.into(),
+                        key: cmd_b.to_owned(),
+                        current: Some(queued_cmd.envelope.clone()),
+                    },
+                    CultCacheExpectedEnvelope {
+                        r#type: DeploymentTransaction::TYPE.into(),
+                        key: refusal.transaction_id.clone(),
+                        current: None,
+                    },
+                ],
+                std::slice::from_ref(&envelope),
+            )?;
+        assert!(
+            !cancel_cas_won,
+            "racing pre-freeze cancel CAS must collide on ordinal-0 tx key and fail"
+        );
+        // Live un-held Sealing deploy is also rejected by fresh `cancel()` call.
+        assert!(cancel(&world_b.state_store, cmd_b, "operator").is_err());
+        let after_b = ControlSnapshot::read(&world_b.state_store)?;
+        assert_eq!(after_b.transaction_for_command(cmd_b).len(), 1);
+        assert!(!after_b.transaction_for_command(cmd_b)[0].is_terminal());
+        Ok(())
+    }
+
+    #[test]
+    fn poll_submitted_command_ignores_corrupt_history_while_queued_resident() -> Result<()> {
+        let world = EngineFixture::new()?;
+        let store = &world.state_store;
+        let history = history_store_path(store);
+        std::fs::write(&history, b"unrelated corrupt history bytes")?;
+        commit_deployment_command(store, CommandKind::Deploy, "up-queued-1", "service", "operator")?;
+        // Command is still resident and queued in control.cc: polling must wait
+        // (Ok(None)) instead of bailing on unrelated corrupt history.cc.
+        assert_eq!(poll_submitted_command(store, "up-queued-1")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_route_binding_set_checks_member_ports_and_upstream_collisions() -> Result<()> {
+        use crate::deployment::{MemberListenerBinding, RouteDriver};
+        let base_route = |id: &str, cfg: &str, stable: u16, pstart: u16, pend: u16| RouteBinding {
+            driver: RouteDriver::NginxStreamTcp,
+            route_id: id.into(),
+            stable_endpoint: format!("tcp://10.77.0.1:{stable}"),
+            private_host: "127.0.0.1".into(),
+            private_port_start: pstart,
+            private_port_end: pend,
+            config_path: PathBuf::from(cfg),
+            reload_unit: "nginx.service".into(),
+            member: None,
+        };
+        // Member stable socket colliding with another target's stable socket.
+        let mut r1 = base_route("alpha", "/etc/nginx/a.conf", 8001, 18100, 18105);
+        r1.member = Some(MemberListenerBinding {
+            stable_endpoint: "tcp://10.77.0.1:8002".into(),
+            private_port_start: 18200,
+            max_connections: 128,
+        });
+        let r2 = base_route("beta", "/etc/nginx/b.conf", 8002, 18300, 18305);
+        assert!(validate_route_binding_set(&[("alpha", &r1), ("beta", &r2)]).is_err());
+
+        // Member private port range colliding with another target's private port range.
+        let mut r3 = base_route("alpha", "/etc/nginx/a.conf", 8001, 18100, 18105);
+        r3.member = Some(MemberListenerBinding {
+            stable_endpoint: "tcp://10.77.0.1:8011".into(),
+            private_port_start: 18302,
+            max_connections: 128,
+        });
+        assert!(validate_route_binding_set(&[("alpha", &r3), ("beta", &r2)]).is_err());
+
+        // `{upstream}_member` colliding with another route whose id lowers to `foo_member`.
+        let mut r4 = base_route("foo", "/etc/nginx/foo.conf", 8001, 18100, 18105);
+        r4.member = Some(MemberListenerBinding {
+            stable_endpoint: "tcp://10.77.0.1:8011".into(),
+            private_port_start: 18200,
+            max_connections: 128,
+        });
+        let r5 = base_route("foo-member", "/etc/nginx/foo-member.conf", 8002, 18300, 18305);
+        let err = validate_route_binding_set(&[("foo", &r4), ("foo-member", &r5)]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("idunn_foo_member"),
+            "expected upstream collision error, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_topology_store_is_quarantined_and_rebuilt_from_control_for_continuity() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let world = EngineFixture::with_workload(Arc::new(StillWorkload))?;
+        let (_, _, incumbent) =
+            deploy_beside_continuity(&world, DeploymentPhase::Warming, DeploymentPhase::Warming)?;
+        let snapshot = ControlSnapshot::read(&world.state_store)?;
+        // Remove the live transactions so continuity supervision will examine the admitted generation.
+        for stored in &snapshot.transactions {
+            SingleFileMessagePackBackingStore::new(&world.state_store)
+                .delete_batch_if_unchanged(std::slice::from_ref(&stored.envelope))?;
+        }
+        // Corrupt topology.cc with garbage bytes and restrict mode to 0640.
+        std::fs::write(&world.engine.options.topology_store, b"corrupt topology bytes")?;
+        std::fs::set_permissions(&world.engine.options.topology_store, std::fs::Permissions::from_mode(0o640))?;
+        assert!(world.engine.topology().is_corrupt());
+
+        // Continuity supervision automatically quarantines the corrupt topology.cc,
+        // rebuilds from control.cc, and restores mode 0644 instead of stalling forever.
+        let _ = world.engine.supervise_one_admitted_generation()?;
+        assert!(
+            !world.engine.topology().is_corrupt(),
+            "corrupt topology.cc must be rebuilt automatically"
+        );
+        assert!(
+            world
+                .engine
+                .topology()
+                .admitted_expected_projection_is_exact(
+                    &incumbent.expected,
+                    &world.engine.provider_anchor_for_plan(&incumbent.plan)?,
+                )?,
+            "rebuilt topology.cc must carry the admitted generation's Expected projection"
+        );
+        let mode = std::fs::metadata(&world.engine.options.topology_store)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "rebuilt topology.cc must be published 0644");
+        let quarantined_count = std::fs::read_dir(world.engine.options.topology_store.parent().unwrap())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(
+            quarantined_count, 1,
+            "corrupt topology.cc must be preserved as a quarantined sibling file"
         );
         Ok(())
     }

@@ -4861,12 +4861,120 @@ fn same_record(current: &CultCacheEnvelope, replacement: &CultCacheEnvelope) -> 
         && current.payload == replacement.payload
 }
 
+/// One incarnation's authoritative records prepared for rebuilding a corrupt
+/// `topology.cc` projection from `control.cc`.
+pub struct RebuiltTopologyIncarnation<'a> {
+    pub expected: &'a IdunnExpectedIncarnationRecord,
+    pub provider_anchor: &'a ServiceIdentityTrustAnchor,
+    pub activation: Option<&'a IdunnRuntimeActivationRecord>,
+    pub lease: Option<&'a IdunnProcessWriteLeaseRecord>,
+}
+
 impl CultCacheTopologyDriver {
     fn snapshot(&self) -> Result<Vec<CultCacheEnvelope>> {
         if !self.projection_store.exists() {
             return Ok(Vec::new());
         }
         SingleFileMessagePackBackingStore::new(&self.projection_store).pull_all_read_only_snapshot()
+    }
+
+    /// True when `topology.cc` exists on disk as a readable regular file whose
+    /// bytes cannot be decoded as a CultCache store. Valid stores with
+    /// substituted records are NOT corrupt and keep failing closed on
+    /// substitution checks; transient OS I/O or permission errors are NOT
+    /// misclassified as corruption.
+    pub fn is_corrupt(&self) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(&self.projection_store) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        if fs::read(&self.projection_store).is_err() {
+            return false;
+        }
+        self.snapshot().is_err()
+    }
+
+    /// Atomically move a corrupt `topology.cc` aside to
+    /// `topology.cc.corrupt-<millis>-<uuid>` so a clean rebuild from `control.cc`
+    /// can replace it without discarding forensic evidence.
+    pub fn quarantine_corrupt_store(&self) -> Result<Option<PathBuf>> {
+        if !self.is_corrupt() {
+            return Ok(None);
+        }
+        let file_name = self
+            .projection_store
+            .file_name()
+            .context("topology projection path has no file name")?
+            .to_string_lossy();
+        let now = chrono::Utc::now().timestamp_millis();
+        let quarantined = self.projection_store.with_file_name(format!(
+            "{file_name}.corrupt-{now}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::rename(&self.projection_store, &quarantined).with_context(|| {
+            format!(
+                "quarantining corrupt topology store {} to {}",
+                self.projection_store.display(),
+                quarantined.display()
+            )
+        })?;
+        sync_parent_directory(&self.projection_store)?;
+        Ok(Some(quarantined))
+    }
+
+    /// Write a fresh `topology.cc` projection from authoritative `control.cc`
+    /// incarnations after quarantining a corrupt store. Later entries overwrite
+    /// earlier ones under the same `(type, key)` so a live continuity activation
+    /// supersedes the admitted generation's activation on the same key.
+    pub fn write_rebuilt_snapshot(
+        &self,
+        incarnations: &[RebuiltTopologyIncarnation<'_>],
+    ) -> Result<()> {
+        let mut by_id: BTreeMap<(String, String), CultCacheEnvelope> = BTreeMap::new();
+        for item in incarnations {
+            item.expected.validate()?;
+            let anchor = runtime_presence_trust_anchor(item.expected, item.provider_anchor)?;
+            let key = incarnation_key(item.expected)?;
+            let exp_env = expected_envelope(item.expected)?;
+            by_id.insert((exp_env.r#type.clone(), exp_env.key.clone()), exp_env);
+            let anc_env = anchor_envelope(&anchor)?;
+            by_id.insert((anc_env.r#type.clone(), anc_env.key.clone()), anc_env);
+            if let Some(activation) = item.activation {
+                activation.validate()?;
+                ensure!(
+                    activation.expected_projection_sha256 == item.expected.canonical_sha256()?,
+                    "rebuilt activation does not bind its Expected projection"
+                );
+                let act_env = activation_envelope(&key, activation)?;
+                by_id.insert((act_env.r#type.clone(), act_env.key.clone()), act_env);
+                if let Some(lease) = item.lease {
+                    validate_topology_lease(item.expected, activation, lease)?;
+                    let lease_env = CultCacheEnvelope {
+                        key: key.clone(),
+                        r#type: IdunnProcessWriteLeaseRecord::TYPE.into(),
+                        payload: lease.canonical_bytes()?,
+                        stored_at: rfc3339_millis(lease.issued_at_unix_millis)?,
+                        schema_id: Some(IDUNN_PROCESS_WRITE_LEASE_SCHEMA.into()),
+                    };
+                    by_id.insert((lease_env.r#type.clone(), lease_env.key.clone()), lease_env);
+                }
+            }
+        }
+        let entries: Vec<CultCacheEnvelope> = by_id.into_values().collect();
+        match exchange_behind_private_lock(&self.projection_store, &[], &entries)? {
+            TryCompareExchangeSnapshotOutcome::Exchanged => {
+                publish_file_mode(&self.projection_store)?;
+                Ok(())
+            }
+            TryCompareExchangeSnapshotOutcome::Mismatch => {
+                bail!("topology projection changed during rebuild")
+            }
+            TryCompareExchangeSnapshotOutcome::LockContended => {
+                Err(LockContended { store: "topology projection" }.into())
+            }
+        }
     }
 
     /// Apply one whole-snapshot mutation with compare-and-swap. `mutate`
@@ -4883,6 +4991,7 @@ impl CultCacheTopologyDriver {
         for _ in 0..8 {
             let entries = self.snapshot()?;
             let Some(replacement) = mutate(&entries)? else {
+                publish_file_mode(&self.projection_store)?;
                 return Ok(());
             };
             match exchange_behind_private_lock(&self.projection_store, &entries, &replacement)? {
@@ -6650,6 +6759,7 @@ pub(crate) fn write_immutable_record(path: &Path, envelope: CultCacheEnvelope) -
     }
 }
 
+#[cfg(test)]
 fn upsert_record(path: &Path, replacement: CultCacheEnvelope) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -8061,7 +8171,7 @@ fn endpoint_host_port(endpoint: &str, scheme: &str) -> Result<(String, u16)> {
     Ok((host.to_owned(), port))
 }
 
-fn nginx_identifier(route_id: &str) -> Result<String> {
+pub(crate) fn nginx_identifier(route_id: &str) -> Result<String> {
     ensure!(!route_id.is_empty(), "nginx route id is empty");
     let mut identifier = String::from("idunn_");
     for byte in route_id.bytes() {
@@ -8378,6 +8488,17 @@ pub(crate) fn ensure_traversable_dir(dir: &Path) -> Result<()> {
         }
         fchmod_nofollow(dir, 0o755, true)?;
     }
+    Ok(())
+}
+
+/// Create `dir` (and any missing ancestors) and tighten the leaf `dir` to mode
+/// `0700` without following symlinks (used for isolated signing-identity roots
+/// such as `/var/lib/gamecult/idunn/identity`).
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating private directory {}", dir.display()))?;
+    #[cfg(unix)]
+    fchmod_nofollow(dir, 0o700, true)?;
     Ok(())
 }
 
