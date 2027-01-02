@@ -23222,7 +23222,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 bail!("the transaction never reached Routing")
             }
 
-            fn transaction(&self) -> Result<DeploymentTransaction> {
+            pub(super) fn transaction(&self) -> Result<DeploymentTransaction> {
                 Ok(resident(&self.world)?.value)
             }
 
