@@ -29145,9 +29145,23 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             });
             replace_transaction(&routed.world.state_store, &stored, &next)?;
         }
-        assert!(routed.world.engine.retire_one_terminal_transaction()?);
+        // replace_transaction archives terminal transactions to history.cc automatically.
         std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part C")?;
         let snapshot_c = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(
+            snapshot_c.transactions.is_empty(),
+            "terminal FailedAfterFencing transaction must be retired out of control.cc"
+        );
+        assert!(
+            routed
+                .world
+                .engine
+                .history_for_decision()?
+                .iter()
+                .flatten()
+                .any(|tx| tx.transaction_id == stateful_deploy.transaction_id),
+            "terminal FailedAfterFencing transaction must be present in history.cc"
+        );
         assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_c)?);
         let entries_c = SingleFileMessagePackBackingStore::new(
             &routed.world.engine.options.topology_store,
