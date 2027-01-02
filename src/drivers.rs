@@ -9,8 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(test)]
+use cultcache_rs::CultCacheExpectedEnvelope;
 use cultcache_rs::{
-    CacheBackingStore, CultCacheEnvelope, CultCacheExpectedEnvelope, DatabaseEntry,
+    CacheBackingStore, CultCacheEnvelope, DatabaseEntry,
     SingleFileMessagePackBackingStore, TryCompareExchangeSnapshotOutcome,
 };
 use cultmesh_rs::{CultMeshRudpSnapshotOptions, request_raw_snapshot_from_rudp_catalog};

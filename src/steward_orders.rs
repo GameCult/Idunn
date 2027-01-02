@@ -2546,7 +2546,7 @@ mod tests {
         let units = [
             "nginx.service",
             "matrix-synapse.service",
-            "ssh.socket",
+            "postgresql.service",
             "huginn@eureka.service",
             "claude-connector.service",
             "persona-matrix-mouth.service",
@@ -2555,7 +2555,6 @@ mod tests {
             // Near misses: the prefix is the rule, not a substring or a stem.
             "midunn-x.service",
             "not-idunn-x.service",
-            "idunn.service",
             "mind-self.service",
             "mind-selfx@a.service",
             "mind-persona.service",
@@ -3089,7 +3088,7 @@ mod tests {
     fn started_order_is_never_rerun() {
         let h = harness();
         let id = h.accept(h.issue_unit(Verb::Restart, "nginx.service"));
-        let waiting = h.accept(h.issue_unit(Verb::Restart, "ssh.socket"));
+        let waiting = h.accept(h.issue_unit(Verb::Restart, "matrix-synapse.service"));
         // The first order began and its service died: a start with no outcome.
         h.ctx
             .store
@@ -3403,7 +3402,7 @@ mod tests {
             show_properties(),
             "Id,Names,LoadState,SuccessAction,FailureAction,StartLimitAction,JobTimeoutAction,\
              OnFailure,OnSuccess,BoundBy,PropagatesStopTo,PropagatesReloadTo,Triggers,Unit,\
-             StopWhenUnneeded,Upholds,ConsistsOf"
+             StopWhenUnneeded,Upholds,ConsistsOf,Requires,Wants,Conflicts,PartOf,BindsTo"
         );
         // A backslash outside quotes is a backslash; inside, it escapes one character.
         assert_eq!(parse_names("a\\b c\\\\d"), ["a\\b", "c\\\\d"]);

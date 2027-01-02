@@ -7635,6 +7635,7 @@ impl Engine {
             // no longer exists -- which the workload rightly refuses to adopt.
             // That record is published from observation once the process is up.
             let repair = (|| -> Result<()> {
+                let _ = self.rebuild_topology_if_corrupt(&snapshot)?;
                 let topology = self.topology();
                 let provider_anchor = self.provider_anchor_for_plan(&current.value.plan)?;
                 if !topology.admitted_expected_projection_is_exact(
@@ -22771,6 +22772,10 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 .replace(
                     "/var/lib/gamecult/idunn/service-lifecycle-brake.cc",
                     &world.root.join("service-lifecycle-brake.cc").display().to_string(),
+                )
+                .replace(
+                    "/var/lib/gamecult/idunn/service-deployment-brake.cc",
+                    &world.root.join("service-deployment-brake.cc").display().to_string(),
                 );
             let (binding, recipe_source) = if stateful {
                 std::fs::create_dir_all(world.root.join("lease"))?;
@@ -28655,6 +28660,11 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // wins and retires cmd before `freeze_command` runs. `freeze_command` must
         // lose its CAS cleanly and leave zero orphan transactions in control.cc.
         let world_a = EngineFixture::new()?;
+        std::fs::create_dir_all(world_a.root.join("bindings"))?;
+        std::fs::write(
+            world_a.root.join("bindings/service.toml"),
+            crate::deployment_plan::tests::BINDING,
+        )?;
         let cmd_a = "up-race-cancel-first";
         commit_deployment_command(
             &world_a.state_store,
@@ -28682,6 +28692,11 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // then `freeze_command` wins first and writes ordinal-0 tx. `cancel`'s pre-freeze
         // CAS must fail cleanly instead of reporting cancelled while the deploy runs.
         let world_b = EngineFixture::new()?;
+        std::fs::create_dir_all(world_b.root.join("bindings"))?;
+        std::fs::write(
+            world_b.root.join("bindings/service.toml"),
+            crate::deployment_plan::tests::BINDING,
+        )?;
         let cmd_b = "up-race-freeze-first";
         commit_deployment_command(
             &world_b.state_store,

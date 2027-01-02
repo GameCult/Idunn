@@ -2742,9 +2742,12 @@ nodes = ["yggdrasil"]
         // Overlapping the route's own private range, in either direction.
         assert!(start("18835").is_err());
         assert!(start("18825").is_err());
-        // Adjacent but disjoint is fine, above the route's range or below it.
-        assert!(start("18840").is_ok());
-        assert!(start("18822").is_ok());
+        // Overlapping the member's own stable endpoint (18840) is refused.
+        assert!(start("18840").is_err());
+        // Adjacent but disjoint is fine, above the member stable port or below the route stable port (18830).
+        assert!(start("18841").is_ok());
+        assert!(start("18821").is_ok());
+        assert!(start("18822").is_err());
         assert!(start("18823").is_err());
         // The connection limit defaults, and zero is refused.
         let limit = |value: &str| {

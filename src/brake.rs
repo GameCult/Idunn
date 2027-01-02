@@ -466,6 +466,7 @@ fn peek_store_header(bytes: &[u8]) -> Option<String> {
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let first = seq.next_element::<String>().ok().flatten();
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok(first.filter(|header| header.starts_with("cultcache.store.")))
         }
     }

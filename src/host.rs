@@ -1360,9 +1360,12 @@ work_root = "{root}/work"
         let temp = tempfile::tempdir()?;
         let identity_store = temp.path().join("host-identity.cc");
         let idunn_store = temp.path().join("idunn-identity.cc");
-        let signer = open_service_identity_at::<IdunnHostActuatorIdentity>(&identity_store)?;
+        let signer =
+            cultnet_rs::enroll_service_identity_at::<IdunnHostActuatorIdentity>(&identity_store)?;
         let idunn_signer =
-            open_service_identity_at::<cultnet_rs::IdunnServiceIdentity>(&idunn_store)?;
+            cultnet_rs::enroll_service_identity_at::<cultnet_rs::IdunnServiceIdentity>(
+                &idunn_store,
+            )?;
         let idunn_anchor = idunn_signer.trust_anchor()?;
         let work_root = temp.path().join("work");
         fs::create_dir_all(work_root.join("logs"))?;

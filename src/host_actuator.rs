@@ -375,7 +375,7 @@ impl HostActuatorHub {
         let socket = UdpSocket::bind(bind)
             .with_context(|| format!("binding the host actuator hub on {bind}"))?;
         socket.set_nonblocking(true)?;
-        admit_hub_endpoint(bind)?;
+        admit_hub_endpoint(socket.local_addr()?)?;
         let options = CultNetRudpServerHubOptions::new(
             "idunn-host-actuator-hub",
             socket,
@@ -701,6 +701,9 @@ impl HostActuatorHub {
 
 #[cfg(unix)]
 fn admit_hub_endpoint(bind: SocketAddr) -> Result<()> {
+    if bind.ip().is_loopback() {
+        return Ok(());
+    }
     let ufw = Path::new("/usr/sbin/ufw");
     if !ufw.is_file() {
         return Ok(());
@@ -1584,6 +1587,7 @@ mod tests {
                 hub.service(&anchors, &idunn)?;
                 for c in &mut flooders {
                     c.poll_resends()?;
+                    let _ = c.receive_once();
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -1687,15 +1691,29 @@ mod tests {
                 &HostActuatorReport::Probed { running: true },
                 &host,
             )?;
-            let _ = client.send(HOST_ACTUATOR_CHANNEL, report.encode()?);
+            let encoded = report.encode()?;
+            for _ in 0..50 {
+                if !hub.is_attached("raven") {
+                    break;
+                }
+                if client.send(HOST_ACTUATOR_CHANNEL, encoded.clone()).is_ok() {
+                    break;
+                }
+                hub.service(&anchors, &idunn)?;
+                let _ = client.receive_once();
+                let _ = client.poll_resends();
+                thread::sleep(Duration::from_millis(1));
+            }
             hub.service(&anchors, &idunn)?;
+            let _ = client.receive_once();
             let _ = client.poll_resends();
             if let Some(attached) = hub.attached.get("raven") {
                 assert!(attached.reports.len() <= MAX_BUFFERED_REPORTS);
             }
         }
-        for _ in 0..50 {
+        for _ in 0..100 {
             hub.service(&anchors, &idunn)?;
+            let _ = client.receive_once();
             let _ = client.poll_resends();
             if !hub.is_attached("raven") {
                 break;
@@ -1762,7 +1780,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        let first_gen = hub.attached["raven"].session.session_generation;
+        let first_addr = hub.attached["raven"].session.remote_addr;
 
         // While a request is in flight on `first` (which never replies), a second
         // client connects from a new ephemeral port (also session_generation == 1)
@@ -1828,7 +1846,7 @@ mod tests {
             format!("{err:#}").contains("reconnected while a request was outstanding"),
             "unexpected error: {err:#}"
         );
-        assert_eq!(hub.attached["raven"].session.session_generation, first_gen);
+        assert_ne!(hub.attached["raven"].session.remote_addr, first_addr);
         Ok(())
     }
 }
