@@ -25044,10 +25044,6 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             Ok(routed)
         }
 
-        pub(super) fn stateful_continuity_at_warming() -> Result<RoutedWorld> {
-            stateful_routed_world(Odin::Unreachable, DeploymentPhase::Warming)
-        }
-
         pub(super) fn stateful_deploy_at_awaiting_ready() -> Result<RoutedWorld> {
             let routed = build_routed_world(
                 Odin::Unreachable,
