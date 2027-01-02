@@ -3172,7 +3172,7 @@ impl SystemdTransientWorkloadDriver {
         release.release.validate_against(plan)?;
         let (_, binding) = plan.parsed_inputs()?;
         let release_root = binding.workload.release_root()?;
-        fs::create_dir_all(release_root)
+        ensure_traversable_dir(release_root)
             .with_context(|| format!("creating release root {}", release_root.display()))?;
         let installed = release_root.join(&release.release.sealed_release_id);
         if !installed.exists() {
@@ -8298,13 +8298,50 @@ fn ensure_bundle_is_reachable_by_workload(
     Ok(())
 }
 
-/// One published file: `0644`, because Idunn's `UMask=027` would land it
-/// `0640 root:root` and deny its readers. A chmod by hand does not hold, since
-/// each publish writes a new file.
+/// Create `dir` (and any missing ancestors) with mode `0755` so non-root
+/// services can traverse published projections and installed releases even
+/// under `UMask=027`. Pre-existing ancestors above `dir` are left untouched.
+pub(crate) fn ensure_traversable_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let mut created = Vec::new();
+    #[cfg(unix)]
+    {
+        for ancestor in dir.ancestors() {
+            if ancestor.as_os_str().is_empty() || ancestor.exists() {
+                break;
+            }
+            created.push(ancestor.to_path_buf());
+        }
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("creating traversable directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in created.into_iter().rev() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("setting 0755 on {}", path.display()))?;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting 0755 on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// One published file: `0644` (and `0755` on its parent directory), because
+/// Idunn's `UMask=027` would land them `0640` / `0750 root:root` and deny its
+/// readers. A chmod by hand does not hold, since each publish writes a new file.
 pub(crate) fn publish_file_mode(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+        {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("publishing directory {}", parent.display()))?;
+        }
         if path.exists() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o644))
                 .with_context(|| format!("publishing {}", path.display()))?;
@@ -10979,6 +11016,33 @@ processes 9
     /// A lock that cannot be inspected is an inspection error, and one that
     /// cannot be created is a creation error: neither is mistaken for the
     /// other, and neither is retried as if another creator had won.
+    #[cfg(unix)]
+    #[test]
+    fn traversable_dirs_and_published_files_override_restrictive_modes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let existing = temp.path().join("idunn-projection");
+        fs::create_dir(&existing)?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o750))?;
+        ensure_traversable_dir(&existing)?;
+        assert_eq!(mode_of(&existing), 0o755);
+
+        let nested_parent = temp.path().join("releases");
+        let nested_child = nested_parent.join("service");
+        ensure_traversable_dir(&nested_child)?;
+        assert_eq!(mode_of(&nested_parent), 0o755);
+        assert_eq!(mode_of(&nested_child), 0o755);
+
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o750))?;
+        let published = existing.join("topology.cc");
+        fs::write(&published, b"data")?;
+        fs::set_permissions(&published, fs::Permissions::from_mode(0o640))?;
+        publish_file_mode(&published)?;
+        assert_eq!(mode_of(&existing), 0o755);
+        assert_eq!(mode_of(&published), 0o644);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_that_cannot_be_inspected_or_created_says_which() {

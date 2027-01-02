@@ -45,7 +45,7 @@ use crate::drivers::{
     LockContended, ProcessIdentity, RouteActuation, RouteActuationGate, RouteActuationRefused, RouteActuators,
     RouteObservation, RoutePreflightReceipt, RunnerPort, RunnerStepFailure, SourcePort,
     StaticFlip, StaticReleasePort, SystemdTransientWorkloadDriver, TopologyPort, WorkloadObservation, WorkloadPort,
-    WriteLeasePort, require_sha256_id,
+    WriteLeasePort, ensure_traversable_dir, require_sha256_id,
 };
 use crate::incident::{CloseReason, IncidentCondition, IncidentStore, render_incidents};
 use crate::runner_evidence::{
@@ -6605,11 +6605,7 @@ impl Engine {
 /// reconcile the projection. The lock is returned so the caller holds it for as
 /// long as the engine runs.
 fn boot(options: RuntimeOptions) -> Result<(ProcessLock, Engine)> {
-    for path in [
-        &options.state_store,
-        &options.topology_store,
-        &options.staging_root,
-    ] {
+    for path in [&options.state_store, &options.staging_root] {
         let directory = if path.extension().is_some() {
             path.parent()
                 .context("configured Idunn path has no parent")?
@@ -6618,6 +6614,17 @@ fn boot(options: RuntimeOptions) -> Result<(ProcessLock, Engine)> {
         };
         fs::create_dir_all(directory)
             .with_context(|| format!("creating Idunn directory {}", directory.display()))?;
+    }
+    for path in [&options.topology_store, &options.incident_store] {
+        let directory = if path.extension().is_some() {
+            path.parent()
+                .context("configured Idunn projection path has no parent")?
+        } else {
+            path.as_path()
+        };
+        ensure_traversable_dir(directory).with_context(|| {
+            format!("creating Idunn projection directory {}", directory.display())
+        })?;
     }
     let lock = ProcessLock::acquire(&options.state_store)?;
     let migrated = migrate_control_store_to_current_schema(&options.state_store)
