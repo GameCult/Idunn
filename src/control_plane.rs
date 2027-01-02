@@ -6742,31 +6742,55 @@ impl Engine {
             Option<&IdunnRuntimeActivationRecord>,
             Option<&IdunnProcessWriteLeaseRecord>,
         )> = Vec::new();
+        let history = self.history_for_decision();
         for generation in &snapshot.admitted {
             let mut demoted_by_abort = false;
             let mut fenced_by_deploy = false;
-            for stored in &snapshot.transactions {
-                let tx = &stored.value;
-                if tx.is_terminal()
-                    || tx.command_kind != CommandKind::Deploy
-                    || tx.incumbent_generation_id.as_deref()
-                        != Some(generation.value.generation_id.as_str())
+            for tx in history
+                .iter()
+                .flatten()
+                .chain(snapshot.transactions.iter().map(|stored| &stored.value))
+            {
+                if tx.incumbent_generation_id.as_deref()
+                    != Some(generation.value.generation_id.as_str())
                 {
                     continue;
                 }
-                if tx
-                    .post_fencing_abort
-                    .as_ref()
-                    .is_some_and(|a| a.topology_reconciliation == CleanupEvidence::Complete)
-                {
-                    demoted_by_abort = true;
-                }
-                if tx
-                    .fencing
-                    .as_ref()
-                    .is_some_and(incumbent_was_stopped_during_fencing)
-                {
-                    fenced_by_deploy = true;
+                match tx.command_kind {
+                    CommandKind::Deploy => {
+                        if tx
+                            .post_fencing_abort
+                            .as_ref()
+                            .is_some_and(|a| a.topology_reconciliation == CleanupEvidence::Complete)
+                            || matches!(
+                                tx.completion,
+                                Some(TransactionCompletion::FailedAfterFencing { .. })
+                            )
+                        {
+                            demoted_by_abort = true;
+                        }
+                        if tx
+                            .fencing
+                            .as_ref()
+                            .is_some_and(incumbent_was_stopped_during_fencing)
+                            || tx.post_fencing_abort.is_some()
+                        {
+                            fenced_by_deploy = true;
+                        }
+                    }
+                    CommandKind::Continuity => {
+                        if tx.pre_fencing_abort.is_some()
+                            || tx.post_fencing_abort.is_some()
+                            || matches!(
+                                tx.completion,
+                                Some(TransactionCompletion::FailedBeforeFencing { .. })
+                                    | Some(TransactionCompletion::FailedAfterFencing { .. })
+                            )
+                        {
+                            demoted_by_abort = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             match self.provider_anchor_for_plan(&generation.value.plan) {
@@ -29002,17 +29026,60 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         )
         .pull_all_read_only_snapshot()?;
         assert!(
+            entries_a.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+            }),
+            "fenced stateful incumbent Expected record must remain"
+        );
+        assert!(
+            entries_a.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnRuntimeActivationRecord::TYPE
+            }),
+            "fenced stateful incumbent Activation record must remain before demotion"
+        );
+        assert!(
             !entries_a.iter().any(|e| {
                 e.key == stateful_inc_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
             }),
             "fenced stateful incumbent lease must never be resurrected on topology rebuild"
         );
 
-        // Part B: live Deploy in post_fencing_abort with topology_reconciliation == Complete
-        // (still non-terminal because source_cleanup == Pending) must keep candidate K2 absent
-        // and keep incumbent G1 demoted to Expected-only (no activation, no lease).
+        // Part A2: post_fencing_abort with fencing == None (error mid-fencing before
+        // persisting tx.fencing) must STILL strip the stateful incumbent's lease.
         {
-            let stored = resident_id(&world, &deploy.transaction_id)?;
+            let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.fencing = None;
+            next.post_fencing_abort = Some(PostFencingAbort {
+                error: "fencing failed before persisting fencing evidence".to_string(),
+                route_restoration: CleanupEvidence::Complete,
+                lease_withdrawal: CleanupEvidence::Pending,
+                candidate_cleanup: CleanupEvidence::Pending,
+                topology_reconciliation: CleanupEvidence::Pending,
+                source_cleanup: CleanupEvidence::Pending,
+            });
+            replace_transaction(&routed.world.state_store, &stored, &next)?;
+        }
+        std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part A2")?;
+        let snapshot_a2 = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_a2)?);
+        let entries_a2 = SingleFileMessagePackBackingStore::new(
+            &routed.world.engine.options.topology_store,
+        )
+        .pull_all_read_only_snapshot()?;
+        assert!(
+            !entries_a2.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+            }),
+            "mid-fencing post_fencing_abort with fencing=None must never resurrect stateful incumbent lease"
+        );
+
+        // Part B: live Deploy in post_fencing_abort with topology_reconciliation == Complete
+        // (non-terminal because source_cleanup == Pending) AND terminal/archived FailedAfterFencing
+        // in history.cc must BOTH keep candidate K2 absent and keep stateful incumbent G1
+        // demoted to Expected-only (no activation, no lease).
+        {
+            let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
             let mut next = stored.value.clone();
             next.post_fencing_abort = Some(PostFencingAbort {
                 error: "simulated post-fencing abort".to_string(),
@@ -29022,31 +29089,80 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 topology_reconciliation: CleanupEvidence::Complete,
                 source_cleanup: CleanupEvidence::Pending,
             });
-            replace_transaction(&world.state_store, &stored, &next)?;
+            replace_transaction(&routed.world.state_store, &stored, &next)?;
         }
-        std::fs::write(&world.engine.options.topology_store, b"corrupt part B")?;
-        let snapshot_b = ControlSnapshot::read(&world.state_store)?;
-        assert!(world.engine.rebuild_topology_if_corrupt(&snapshot_b)?);
-        let entries_b = SingleFileMessagePackBackingStore::new(&world.engine.options.topology_store)
-            .pull_all_read_only_snapshot()?;
+        let stateful_cand_expected = stateful_deploy
+            .expected
+            .as_ref()
+            .expect("seeded stateful deploy carries expected")
+            .clone();
+        let stateful_cand_key = format!(
+            "{}@{}",
+            stateful_cand_expected.target,
+            stateful_cand_expected.canonical_sha256()?
+        );
+        std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part B")?;
+        let snapshot_b = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_b)?);
+        let entries_b = SingleFileMessagePackBackingStore::new(
+            &routed.world.engine.options.topology_store,
+        )
+        .pull_all_read_only_snapshot()?;
         assert!(
-            !entries_b.iter().any(|e| e.key == candidate_key),
+            !entries_b.iter().any(|e| e.key == stateful_cand_key),
             "aborted candidate K2 must not be re-asserted after topology_reconciliation == Complete"
         );
         assert!(
             entries_b.iter().any(|e| {
-                e.key == incumbent_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+                e.key == stateful_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
             }),
-            "demoted incumbent G1 Expected record must remain"
+            "demoted stateful incumbent G1 Expected record must remain"
         );
         assert!(
             !entries_b.iter().any(|e| {
-                e.key == incumbent_key
+                e.key == stateful_inc_key
                     && (e.r#type == IdunnRuntimeActivationRecord::TYPE
                         || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
             }),
-            "demoted incumbent G1 must remain Expected-only (no activation or lease)"
+            "demoted stateful incumbent G1 must remain Expected-only (no activation or lease)"
         );
+
+        // Part C: transition stateful_deploy to terminal FailedAfterFencing, retire to history.cc,
+        // corrupt topology.cc again, and verify G1 STILL stays Expected-only (never resurrected).
+        {
+            let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.post_fencing_abort.as_mut().unwrap().source_cleanup = CleanupEvidence::Complete;
+            next.phase = DeploymentPhase::Failed;
+            next.completion = Some(TransactionCompletion::FailedAfterFencing {
+                error: "simulated post-fencing abort".to_string(),
+                recovery: TerminalRecovery::default(),
+            });
+            replace_transaction(&routed.world.state_store, &stored, &next)?;
+        }
+        assert!(routed.world.engine.retire_one_terminal_transaction()?);
+        std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part C")?;
+        let snapshot_c = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_c)?);
+        let entries_c = SingleFileMessagePackBackingStore::new(
+            &routed.world.engine.options.topology_store,
+        )
+        .pull_all_read_only_snapshot()?;
+        assert!(
+            entries_c.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+            }),
+            "archived FailedAfterFencing must preserve incumbent G1 Expected record"
+        );
+        assert!(
+            !entries_c.iter().any(|e| {
+                e.key == stateful_inc_key
+                    && (e.r#type == IdunnRuntimeActivationRecord::TYPE
+                        || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
+            }),
+            "archived FailedAfterFencing in history.cc must never resurrect dead activation or revoked lease"
+        );
+        let _ = (&world, &incumbent_key, &candidate_key);
         Ok(())
     }
 }
