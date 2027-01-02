@@ -6742,13 +6742,18 @@ impl Engine {
             Option<&IdunnRuntimeActivationRecord>,
             Option<&IdunnProcessWriteLeaseRecord>,
         )> = Vec::new();
-        let history = self.history_for_decision();
+        let history_transactions = match read_history_for_poll(&self.options.state_store) {
+            Ok((_, transactions)) => transactions,
+            Err(error) => {
+                let _ = std::fs::rename(&quarantined, topology.projection_store_path());
+                return Err(error);
+            }
+        };
         for generation in &snapshot.admitted {
             let mut demoted_by_abort = false;
             let mut fenced_by_deploy = false;
-            for tx in history
+            for tx in history_transactions
                 .iter()
-                .flatten()
                 .chain(snapshot.transactions.iter().map(|stored| &stored.value))
             {
                 if tx.incumbent_generation_id.as_deref()
@@ -6774,6 +6779,7 @@ impl Engine {
                             .as_ref()
                             .is_some_and(incumbent_was_stopped_during_fencing)
                             || tx.post_fencing_abort.is_some()
+                            || (tx.is_live() && tx.phase >= DeploymentPhase::Fencing)
                         {
                             fenced_by_deploy = true;
                         }
@@ -6850,10 +6856,9 @@ impl Engine {
                             .is_some()
                             .then_some(tx.activation.as_ref())
                             .flatten();
-                        let lease_withdrawn = tx
-                            .post_fencing_abort
-                            .as_ref()
-                            .is_some_and(|a| a.lease_withdrawal == CleanupEvidence::Complete);
+                        let lease_withdrawn = tx.post_fencing_abort.as_ref().is_some_and(|a| {
+                            !is_continuity || a.lease_withdrawal == CleanupEvidence::Complete
+                        });
                         let lease = (!lease_withdrawn)
                             .then(|| tx.leasing.as_ref().and_then(LeasingEvidence::lease))
                             .flatten();
@@ -25039,6 +25044,19 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             Ok(routed)
         }
 
+        pub(super) fn stateful_deploy_at_awaiting_ready() -> Result<RoutedWorld> {
+            let routed = build_routed_world(
+                Odin::Unreachable,
+                1,
+                DeploymentPhase::Fencing,
+                false,
+                true,
+                CommandKind::Deploy,
+            )?;
+            routed.drive_until(|t| t.phase == DeploymentPhase::AwaitingReady)?;
+            Ok(routed)
+        }
+
         /// Engage the target's lifecycle brake: the dead path may not mint.
         fn engage_lifecycle_brake(routed: &RoutedWorld) -> Result<()> {
             engage_lifecycle_brake_in(&routed.world)
@@ -28955,32 +28973,9 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
     #[cfg(unix)]
     #[test]
     fn corrupt_topology_rebuild_respects_fenced_incumbent_and_post_fencing_abort_cleanup() -> Result<()> {
-        let world = EngineFixture::with_workload(Arc::new(StillWorkload))?;
-        let incumbent = admit_incumbent(&world)?;
-        let deploy = seeded_transaction(
-            &world,
-            DeploymentPhase::Fencing,
-            CommandKind::Deploy,
-            Some(&incumbent),
-        )?;
-        let incumbent_key = format!(
-            "{}@{}",
-            incumbent.expected.target,
-            incumbent.expected.canonical_sha256()?
-        );
-        let candidate_expected = deploy
-            .expected
-            .as_ref()
-            .expect("seeded deploy carries expected")
-            .clone();
-        let candidate_key = format!(
-            "{}@{}",
-            candidate_expected.target,
-            candidate_expected.canonical_sha256()?
-        );
-
-        // Part A: live Deploy that fenced a stateful incumbent must NOT resurrect
-        // the incumbent's revoked write lease when topology.cc is rebuilt.
+        // Part A0: live Deploy at DeploymentPhase::Fencing with fencing == None and
+        // post_fencing_abort == None (e.g., crash/backoff after physical lease revoke
+        // before persisting fencing evidence) must NOT resurrect incumbent's write lease.
         let routed = route_proof::admitted_stateful_world()?;
         let stateful_incumbent = ControlSnapshot::read(&routed.world.state_store)?
             .admitted
@@ -29004,6 +28999,34 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             CommandKind::Deploy,
             Some(&stateful_incumbent),
         )?;
+        std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part A0")?;
+        let snapshot_a0 = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_a0)?);
+        let entries_a0 = SingleFileMessagePackBackingStore::new(
+            &routed.world.engine.options.topology_store,
+        )
+        .pull_all_read_only_snapshot()?;
+        assert!(
+            entries_a0.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+            }),
+            "Part A0: fenced stateful incumbent Expected record must remain"
+        );
+        assert!(
+            entries_a0.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnRuntimeActivationRecord::TYPE
+            }),
+            "Part A0: fenced stateful incumbent Activation record must remain before demotion"
+        );
+        assert!(
+            !entries_a0.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+            }),
+            "Part A0: live Deploy in Fencing with fencing=None must never resurrect incumbent lease"
+        );
+
+        // Part A: live Deploy with fencing == Some(Revoked) must NOT resurrect
+        // the incumbent's revoked write lease when topology.cc is rebuilt.
         {
             let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
             let mut next = stored.value.clone();
@@ -29067,6 +29090,18 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             &routed.world.engine.options.topology_store,
         )
         .pull_all_read_only_snapshot()?;
+        assert!(
+            entries_a2.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+            }),
+            "Part A2: stateful incumbent Expected record must remain"
+        );
+        assert!(
+            entries_a2.iter().any(|e| {
+                e.key == stateful_inc_key && e.r#type == IdunnRuntimeActivationRecord::TYPE
+            }),
+            "Part A2: stateful incumbent Activation record must remain before demotion"
+        );
         assert!(
             !entries_a2.iter().any(|e| {
                 e.key == stateful_inc_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
@@ -29181,7 +29216,137 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             }),
             "archived FailedAfterFencing in history.cc must never resurrect dead activation or revoked lease"
         );
-        let _ = (&world, &incumbent_key, &candidate_key);
+
+        // Part C2: corrupt history.cc while topology.cc is corrupt MUST fail closed
+        // and restore corrupt topology.cc instead of silently resurrecting demoted incumbents.
+        {
+            let history_path = history_store_path(&routed.world.state_store);
+            let saved_history = std::fs::read(&history_path)?;
+            std::fs::write(&history_path, b"corrupt history.cc")?;
+            std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part C2")?;
+            let err = routed.world.engine.rebuild_topology_if_corrupt(&snapshot_c);
+            assert!(
+                err.is_err(),
+                "rebuild_topology_if_corrupt must fail closed when history.cc is unreadable/corrupt"
+            );
+            assert_eq!(
+                std::fs::read(&routed.world.engine.options.topology_store)?,
+                b"corrupt part C2",
+                "failed rebuild must restore quarantined topology.cc so next tick retries"
+            );
+            std::fs::write(&history_path, saved_history)?;
+        }
+
+        // Part A3: live stateful Deploy candidate with LeasingEvidence::Granted in
+        // post_fencing_abort with lease_withdrawal == Pending must NOT resurrect
+        // the abandoned candidate's physically revoked write lease.
+        {
+            let cand_world = route_proof::stateful_deploy_at_awaiting_ready()?;
+            let tx = cand_world.transaction()?;
+            let cand_expected = tx
+                .expected
+                .as_ref()
+                .expect("stateful candidate carries expected")
+                .clone();
+            let cand_key = format!(
+                "{}@{}",
+                cand_expected.target,
+                cand_expected.canonical_sha256()?
+            );
+            assert!(
+                tx.leasing.as_ref().and_then(LeasingEvidence::lease).is_some(),
+                "candidate at AwaitingReady must hold LeasingEvidence::Granted"
+            );
+            let stored = resident_id(&cand_world.world, &tx.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.post_fencing_abort = Some(PostFencingAbort {
+                error: "simulated post-lease abort before lease_withdrawal recorded".to_string(),
+                route_restoration: CleanupEvidence::Complete,
+                lease_withdrawal: CleanupEvidence::Pending,
+                candidate_cleanup: CleanupEvidence::Pending,
+                topology_reconciliation: CleanupEvidence::Pending,
+                source_cleanup: CleanupEvidence::Pending,
+            });
+            replace_transaction(&cand_world.world.state_store, &stored, &next)?;
+            std::fs::write(&cand_world.world.engine.options.topology_store, b"corrupt part A3")?;
+            let snap_a3 = ControlSnapshot::read(&cand_world.world.state_store)?;
+            assert!(cand_world.world.engine.rebuild_topology_if_corrupt(&snap_a3)?);
+            let entries_a3 = SingleFileMessagePackBackingStore::new(
+                &cand_world.world.engine.options.topology_store,
+            )
+            .pull_all_read_only_snapshot()?;
+            assert!(
+                entries_a3.iter().any(|e| {
+                    e.key == cand_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+                }),
+                "Part A3: candidate Expected record remains until topology_reconciliation completes"
+            );
+            assert!(
+                !entries_a3.iter().any(|e| {
+                    e.key == cand_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+                }),
+                "Part A3: Deploy in post_fencing_abort must strip candidate lease even when lease_withdrawal == Pending"
+            );
+        }
+
+        // Part D: archived failed CommandKind::Continuity in history.cc must keep
+        // the incumbent Expected-only (no activation, no lease) on topology rebuild.
+        {
+            let cont_world = route_proof::admitted_stateful_world()?;
+            let cont_inc = ControlSnapshot::read(&cont_world.world.state_store)?
+                .admitted
+                .into_iter()
+                .next()
+                .context("expected admitted stateful incumbent for Part D")?
+                .value;
+            let cont_inc_key = format!(
+                "{}@{}",
+                cont_inc.expected.target,
+                cont_inc.expected.canonical_sha256()?
+            );
+            let cont_tx = seeded_transaction(
+                &cont_world.world,
+                DeploymentPhase::Warming,
+                CommandKind::Continuity,
+                Some(&cont_inc),
+            )?;
+            let stored = resident_id(&cont_world.world, &cont_tx.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.pre_fencing_abort = Some(PreFencingAbort {
+                error: "simulated continuity abort".to_string(),
+                candidate_cleanup: CleanupEvidence::Complete,
+                topology_reconciliation: CleanupEvidence::Complete,
+                source_cleanup: CleanupEvidence::Complete,
+            });
+            next.phase = DeploymentPhase::Complete;
+            next.phase_deadline = None;
+            next.completion = Some(TransactionCompletion::FailedBeforeFencing {
+                error: "simulated continuity abort".to_string(),
+            });
+            replace_transaction(&cont_world.world.state_store, &stored, &next)?;
+            std::fs::write(&cont_world.world.engine.options.topology_store, b"corrupt part D")?;
+            let snap_d = ControlSnapshot::read(&cont_world.world.state_store)?;
+            assert!(snap_d.transactions.is_empty());
+            assert!(cont_world.world.engine.rebuild_topology_if_corrupt(&snap_d)?);
+            let entries_d = SingleFileMessagePackBackingStore::new(
+                &cont_world.world.engine.options.topology_store,
+            )
+            .pull_all_read_only_snapshot()?;
+            assert!(
+                entries_d.iter().any(|e| {
+                    e.key == cont_inc_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+                }),
+                "Part D: archived failed Continuity must keep incumbent Expected record"
+            );
+            assert!(
+                !entries_d.iter().any(|e| {
+                    e.key == cont_inc_key
+                        && (e.r#type == IdunnRuntimeActivationRecord::TYPE
+                            || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
+                }),
+                "Part D: archived failed Continuity in history.cc must never resurrect dead activation or lease"
+            );
+        }
         Ok(())
     }
 }
