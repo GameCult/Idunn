@@ -8298,53 +8298,101 @@ fn ensure_bundle_is_reachable_by_workload(
     Ok(())
 }
 
+#[cfg(unix)]
+fn fchmod_nofollow(path: &Path, mode: u32, expect_dir: bool) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!("refusing to chmod symlink {}", path.display());
+    }
+    if expect_dir {
+        ensure!(
+            metadata.is_dir(),
+            "refusing to set directory mode on non-directory {}",
+            path.display()
+        );
+    } else {
+        ensure!(
+            metadata.is_file(),
+            "refusing to set file mode on non-regular file {}",
+            path.display()
+        );
+    }
+    let mut flags = libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    if expect_dir {
+        flags |= libc::O_DIRECTORY;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .with_context(|| format!("opening {} without following symlinks", path.display()))?;
+    // SAFETY: `file` owns a live open descriptor.
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fchmod {mode:#o} on {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Create `dir` (and any missing ancestors) with mode `0755` so non-root
 /// services can traverse published projections and installed releases even
-/// under `UMask=027`. Pre-existing ancestors above `dir` are left untouched.
+/// under `UMask=027`. Symlinks are refused and pre-existing ancestors above
+/// `dir` are left untouched.
 pub(crate) fn ensure_traversable_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     let mut created = Vec::new();
     #[cfg(unix)]
     {
         for ancestor in dir.ancestors() {
-            if ancestor.as_os_str().is_empty() || ancestor.exists() {
+            if ancestor.as_os_str().is_empty() {
                 break;
             }
-            created.push(ancestor.to_path_buf());
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    ensure!(
+                        !metadata.file_type().is_symlink(),
+                        "refusing to traverse symlink {}",
+                        ancestor.display()
+                    );
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    created.push(ancestor.to_path_buf());
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspecting {}", ancestor.display()));
+                }
+            }
         }
     }
     fs::create_dir_all(dir)
         .with_context(|| format!("creating traversable directory {}", dir.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         for path in created.into_iter().rev() {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("setting 0755 on {}", path.display()))?;
+            fchmod_nofollow(&path, 0o755, true)?;
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("setting 0755 on {}", dir.display()))?;
+        fchmod_nofollow(dir, 0o755, true)?;
     }
     Ok(())
 }
 
-/// One published file: `0644` (and `0755` on its parent directory), because
-/// Idunn's `UMask=027` would land them `0640` / `0750 root:root` and deny its
-/// readers. A chmod by hand does not hold, since each publish writes a new file.
+/// One published file: `0644`, because Idunn's `UMask=027` would land it
+/// `0640 root:root` and deny its readers. Never follows symlinks and never
+/// widens parent directory permissions (`boot()` owns directory modes).
 pub(crate) fn publish_file_mode(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && parent.exists()
-        {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("publishing directory {}", parent.display()))?;
-        }
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644))
-                .with_context(|| format!("publishing {}", path.display()))?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => fchmod_nofollow(path, 0o644, false)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspecting {}", path.display()));
+            }
         }
     }
     Ok(())
@@ -11033,13 +11081,32 @@ processes 9
         assert_eq!(mode_of(&nested_parent), 0o755);
         assert_eq!(mode_of(&nested_child), 0o755);
 
+        // publish_file_mode must chmod only the file and leave a tighter parent untouched.
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o750))?;
         let published = existing.join("topology.cc");
         fs::write(&published, b"data")?;
         fs::set_permissions(&published, fs::Permissions::from_mode(0o640))?;
         publish_file_mode(&published)?;
-        assert_eq!(mode_of(&existing), 0o755);
+        assert_eq!(mode_of(&existing), 0o750);
         assert_eq!(mode_of(&published), 0o644);
+
+        // Both helpers refuse symlinks without touching the target.
+        let real_dir = temp.path().join("real-dir");
+        fs::create_dir(&real_dir)?;
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700))?;
+        let dir_link = temp.path().join("dir-link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link)?;
+        assert!(ensure_traversable_dir(&dir_link).is_err());
+        assert!(ensure_traversable_dir(&dir_link.join("child")).is_err());
+        assert_eq!(mode_of(&real_dir), 0o700);
+
+        let real_file = temp.path().join("real-file");
+        fs::write(&real_file, b"secret")?;
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600))?;
+        let file_link = temp.path().join("file-link");
+        std::os::unix::fs::symlink(&real_file, &file_link)?;
+        assert!(publish_file_mode(&file_link).is_err());
+        assert_eq!(mode_of(&real_file), 0o600);
         Ok(())
     }
 
