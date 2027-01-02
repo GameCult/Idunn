@@ -29364,6 +29364,27 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 cand_expected.target,
                 cand_expected.canonical_sha256()?
             );
+            let snap_cmd = ControlSnapshot::read(&cont_lease.world.state_store)?;
+            let stored_cmd = snap_cmd
+                .commands
+                .iter()
+                .find(|c| c.value.command_id == cand_tx.command_id)
+                .expect("command present");
+            let mut next_cmd = stored_cmd.value.clone();
+            next_cmd.kind = CommandKind::Continuity;
+            let cmd_env = command_envelope(&next_cmd, next_cmd.submitted_at_unix_millis)?;
+            ensure!(
+                SingleFileMessagePackBackingStore::new(&cont_lease.world.state_store)
+                    .compare_exchange(
+                        &[CultCacheExpectedEnvelope {
+                            r#type: DeploymentCommand::TYPE.into(),
+                            key: stored_cmd.value.command_id.clone(),
+                            current: Some(stored_cmd.envelope.clone()),
+                        }],
+                        std::slice::from_ref(&cmd_env),
+                    )?,
+                "failed to update command kind to Continuity"
+            );
             let stored = resident_id(&cont_lease.world, &cand_tx.transaction_id)?;
             let mut next = stored.value.clone();
             next.command_kind = CommandKind::Continuity;
