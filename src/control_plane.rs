@@ -22747,8 +22747,8 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             NotReady,
         }
 
-        struct RoutedWorld {
-            world: EngineFixture,
+        pub(super) struct RoutedWorld {
+            pub(super) world: EngineFixture,
             workload: Arc<SwitchWorkload>,
             stub: Arc<RuntimeStub>,
             odin: Odin,
@@ -24995,7 +24995,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
 
         /// A target with a process write lease, admitted and running.
         #[cfg(unix)]
-        fn admitted_stateful_world() -> Result<RoutedWorld> {
+        pub(super) fn admitted_stateful_world() -> Result<RoutedWorld> {
             let routed = stateful_routed_world(Odin::Unreachable, DeploymentPhase::Fencing)?;
             routed.drive_until(|t| t.phase == DeploymentPhase::AwaitingReady)?;
             let granted_lease = routed
@@ -28928,6 +28928,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn corrupt_topology_rebuild_respects_fenced_incumbent_and_post_fencing_abort_cleanup() -> Result<()> {
         let world = EngineFixture::with_workload(Arc::new(StillWorkload))?;
@@ -28954,27 +28955,57 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             candidate_expected.canonical_sha256()?
         );
 
-        // Part A: live Deploy that fenced the incumbent must NOT resurrect the incumbent's
-        // revoked write lease when topology.cc is rebuilt.
+        // Part A: live Deploy that fenced a stateful incumbent must NOT resurrect
+        // the incumbent's revoked write lease when topology.cc is rebuilt.
+        let routed = route_proof::admitted_stateful_world()?;
+        let stateful_incumbent = ControlSnapshot::read(&routed.world.state_store)?
+            .admitted
+            .into_iter()
+            .next()
+            .context("expected admitted stateful incumbent")?
+            .value;
+        let inc_lease = stateful_incumbent
+            .leasing
+            .lease()
+            .context("stateful incumbent must carry a write lease")?;
+        let inc_lease_sha = inc_lease.canonical_sha256()?;
+        let stateful_inc_key = format!(
+            "{}@{}",
+            stateful_incumbent.expected.target,
+            stateful_incumbent.expected.canonical_sha256()?
+        );
+        let stateful_deploy = seeded_transaction(
+            &routed.world,
+            DeploymentPhase::Fencing,
+            CommandKind::Deploy,
+            Some(&stateful_incumbent),
+        )?;
         {
-            let stored = resident_id(&world, &deploy.transaction_id)?;
+            let stored = resident_id(&routed.world, &stateful_deploy.transaction_id)?;
             let mut next = stored.value.clone();
+            let cand_requires_lease = next
+                .expected
+                .as_ref()
+                .map(|e| e.write_lease_required)
+                .unwrap_or(false);
             next.fencing = Some(FencingEvidence::Revoked {
-                incumbent_lease_sha256: Some("sha256-incumbent-lease".to_string()),
-                candidate_lease_path_verified_empty: true,
+                incumbent_lease_sha256: Some(inc_lease_sha),
+                candidate_lease_path_verified_empty: cand_requires_lease,
             });
-            replace_transaction(&world.state_store, &stored, &next)?;
+            replace_transaction(&routed.world.state_store, &stored, &next)?;
         }
-        std::fs::write(&world.engine.options.topology_store, b"corrupt part A")?;
-        let snapshot_a = ControlSnapshot::read(&world.state_store)?;
-        assert!(world.engine.rebuild_topology_if_corrupt(&snapshot_a)?);
-        let entries_a = SingleFileMessagePackBackingStore::new(&world.engine.options.topology_store)
-            .pull_all_read_only_snapshot()?;
+        std::fs::write(&routed.world.engine.options.topology_store, b"corrupt part A")?;
+        let snapshot_a = ControlSnapshot::read(&routed.world.state_store)?;
+        assert!(routed.world.engine.rebuild_topology_if_corrupt(&snapshot_a)?);
+        let entries_a = SingleFileMessagePackBackingStore::new(
+            &routed.world.engine.options.topology_store,
+        )
+        .pull_all_read_only_snapshot()?;
         assert!(
             !entries_a.iter().any(|e| {
-                e.key == incumbent_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+                e.key == stateful_inc_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
             }),
-            "fenced incumbent lease must never be resurrected on topology rebuild"
+            "fenced stateful incumbent lease must never be resurrected on topology rebuild"
         );
 
         // Part B: live Deploy in post_fencing_abort with topology_reconciliation == Complete
