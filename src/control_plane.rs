@@ -29354,9 +29354,11 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // Part A3b: stateful CommandKind::Continuity in post_fencing_abort with
         // lease_withdrawal == Pending must also strip its candidate write lease.
         {
-            let mut cont_lease = StatefulContinuityFixture::new()?;
-            let (cand_tx, _inc_key) = cont_lease.enter_candidate_leased()?;
-            let cand_expected = cand_tx.expected.as_ref().unwrap();
+            use cultcache_rs::CacheBackingStore;
+
+            let cont_lease = route_proof::stateful_deploy_at_awaiting_ready()?;
+            let cand_tx = cont_lease.transaction()?;
+            let cand_expected = cand_tx.expected.as_ref().unwrap().clone();
             let cand_key = format!(
                 "{}@{}",
                 cand_expected.target,
@@ -29367,6 +29369,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             next.command_kind = CommandKind::Continuity;
             next.post_fencing_abort = Some(PostFencingAbort {
                 error: "simulated continuity abort with pending lease withdrawal".to_string(),
+                route_restoration: CleanupEvidence::Complete,
                 lease_withdrawal: CleanupEvidence::Pending,
                 candidate_cleanup: CleanupEvidence::Pending,
                 topology_reconciliation: CleanupEvidence::Pending,
@@ -29447,6 +29450,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             next_d2.command_kind = CommandKind::Continuity;
             next_d2.post_fencing_abort = Some(PostFencingAbort {
                 error: "simulated post-fencing continuity failure".to_string(),
+                route_restoration: CleanupEvidence::Complete,
                 lease_withdrawal: CleanupEvidence::Complete,
                 candidate_cleanup: CleanupEvidence::Complete,
                 topology_reconciliation: CleanupEvidence::Complete,
@@ -29456,6 +29460,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             next_d2.phase_deadline = None;
             next_d2.completion = Some(TransactionCompletion::FailedAfterFencing {
                 error: "simulated post-fencing continuity failure".to_string(),
+                recovery: TerminalRecovery::default(),
             });
             replace_transaction(&cont_lease.world.state_store, &stored_d2, &next_d2)?;
             std::fs::write(&cont_lease.world.engine.options.topology_store, b"corrupt part D2")?;
