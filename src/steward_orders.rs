@@ -139,8 +139,8 @@ const BOOT_SYNC_TARGETS: [&str; 8] = [
 ];
 
 fn is_host_service_or_destructive(lower: &str) -> bool {
-    if HOST_NAMES.iter().any(|host| lower == *host)
-        || DESTRUCTIVE_TARGETS.iter().any(|target| lower == *target)
+    if HOST_NAMES.contains(&lower)
+        || DESTRUCTIVE_TARGETS.contains(&lower)
         || lower.starts_with("wg-quick@")
         || lower.starts_with("user-runtime-dir@")
     {
@@ -918,18 +918,29 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
         if !target_facts.upholds.is_empty() {
             return Ok(Some(refused(&target, Via::Upholds)));
         }
+        for dep in target_facts.requires.iter().chain(target_facts.wants.iter()) {
+            if is_refused_name(dep) {
+                return Ok(Some(refused(dep, Via::Alias)));
+            }
+            if is_refused_dep(dep) || dep.eq_ignore_ascii_case("shutdown.target") {
+                return Ok(Some(refused(dep, Via::Host)));
+            }
+        }
         for dep in target_facts
-            .requires
+            .conflicts
             .iter()
-            .chain(target_facts.wants.iter())
-            .chain(target_facts.conflicts.iter())
             .chain(target_facts.part_of.iter())
             .chain(target_facts.binds_to.iter())
         {
             if is_refused_name(dep) {
                 return Ok(Some(refused(dep, Via::Alias)));
             }
-            if is_refused_dep(dep) {
+            let dep_lower = dep.to_ascii_lowercase();
+            if is_host_service_or_destructive(&dep_lower)
+                || (dep_lower != "shutdown.target"
+                    && (BOOT_SYNC_TARGETS.contains(&dep_lower.as_str())
+                        || dep_lower.ends_with(".mount")))
+            {
                 return Ok(Some(refused(dep, Via::Host)));
             }
         }

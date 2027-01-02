@@ -6766,6 +6766,17 @@ impl Engine {
                 continue;
             }
             let is_continuity = tx.command_kind == CommandKind::Continuity;
+            let topology_reconciled = tx
+                .pre_fencing_abort
+                .as_ref()
+                .is_some_and(|a| a.topology_reconciliation == CleanupEvidence::Complete)
+                || tx
+                    .post_fencing_abort
+                    .as_ref()
+                    .is_some_and(|a| a.topology_reconciliation == CleanupEvidence::Complete);
+            if topology_reconciled && !is_continuity {
+                continue;
+            }
             if !is_continuity && tx.expected_publication_sha256.is_none() {
                 continue;
             }
@@ -6776,13 +6787,23 @@ impl Engine {
                 Ok(anchor) => {
                     let idx = anchors.len();
                     anchors.push(anchor);
-                    let activation = tx
-                        .activation_publication_sha256
-                        .is_some()
-                        .then_some(tx.activation.as_ref())
-                        .flatten();
-                    let lease = tx.leasing.as_ref().and_then(LeasingEvidence::lease);
-                    entries.push((expected, idx, activation, lease));
+                    if topology_reconciled {
+                        entries.push((expected, idx, None, None));
+                    } else {
+                        let activation = tx
+                            .activation_publication_sha256
+                            .is_some()
+                            .then_some(tx.activation.as_ref())
+                            .flatten();
+                        let lease_withdrawn = tx
+                            .post_fencing_abort
+                            .as_ref()
+                            .is_some_and(|a| a.lease_withdrawal == CleanupEvidence::Complete);
+                        let lease = (!lease_withdrawn)
+                            .then(|| tx.leasing.as_ref().and_then(LeasingEvidence::lease))
+                            .flatten();
+                        entries.push((expected, idx, activation, lease));
+                    }
                 }
                 Err(error) => eprintln!(
                     "Idunn skipped live transaction {} during topology rebuild because its provider anchor could not be read: {error:#}",
