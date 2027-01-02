@@ -29376,10 +29376,6 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             let cmd_env = command_envelope(&next_cmd, next_cmd.requested_at_unix_millis)?;
             let store_handle = SingleFileMessagePackBackingStore::new(&cont_lease.world.state_store);
             ensure!(
-                store_handle.delete_batch_if_unchanged(std::slice::from_ref(&stored_cmd.envelope))?,
-                "failed to retire deploy command envelope"
-            );
-            ensure!(
                 store_handle.compare_exchange(
                     &[CultCacheExpectedEnvelope {
                         r#type: DeploymentCommand::TYPE.into(),
@@ -29406,6 +29402,10 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 source_cleanup: CleanupEvidence::Pending,
             });
             replace_transaction(&cont_lease.world.state_store, &stored, &next)?;
+            ensure!(
+                store_handle.delete_batch_if_unchanged(std::slice::from_ref(&stored_cmd.envelope))?,
+                "failed to retire deploy command envelope"
+            );
             std::fs::write(&cont_lease.world.engine.options.topology_store, b"corrupt part A3b")?;
             let snap = ControlSnapshot::read(&cont_lease.world.state_store)?;
             assert!(cont_lease.world.engine.rebuild_topology_if_corrupt(&snap)?);
