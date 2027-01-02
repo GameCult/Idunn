@@ -29292,29 +29292,21 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // Part D: archived failed CommandKind::Continuity in history.cc must keep
         // the incumbent Expected-only (no activation, no lease) on topology rebuild.
         {
-            let cont_world = route_proof::admitted_stateful_world()?;
-            let cont_inc = ControlSnapshot::read(&cont_world.world.state_store)?
-                .admitted
-                .into_iter()
-                .next()
-                .context("expected admitted stateful incumbent for Part D")?
-                .value;
+            let cont_world = TestWorld::new()?;
+            let cont_inc = admitted_incumbent(&cont_world)?;
             let cont_inc_key = format!(
                 "{}@{}",
                 cont_inc.expected.target,
                 cont_inc.expected.canonical_sha256()?
             );
             let cont_tx = seeded_transaction(
-                &cont_world.world,
+                &cont_world,
                 DeploymentPhase::Warming,
-                CommandKind::Deploy,
+                CommandKind::Continuity,
                 Some(&cont_inc),
             )?;
-            let stored = resident_id(&cont_world.world, &cont_tx.transaction_id)?;
+            let stored = resident_id(&cont_world, &cont_tx.transaction_id)?;
             let mut next = stored.value.clone();
-            next.command_kind = CommandKind::Continuity;
-            next.fencing = None;
-            next.leasing = None;
             next.pre_fencing_abort = Some(PreFencingAbort {
                 error: "simulated continuity abort".to_string(),
                 candidate_cleanup: CleanupEvidence::Complete,
@@ -29326,13 +29318,13 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             next.completion = Some(TransactionCompletion::FailedBeforeFencing {
                 error: "simulated continuity abort".to_string(),
             });
-            replace_transaction(&cont_world.world.state_store, &stored, &next)?;
-            std::fs::write(&cont_world.world.engine.options.topology_store, b"corrupt part D")?;
-            let snap_d = ControlSnapshot::read(&cont_world.world.state_store)?;
+            replace_transaction(&cont_world.state_store, &stored, &next)?;
+            std::fs::write(&cont_world.engine.options.topology_store, b"corrupt part D")?;
+            let snap_d = ControlSnapshot::read(&cont_world.state_store)?;
             assert!(snap_d.transactions.is_empty());
-            assert!(cont_world.world.engine.rebuild_topology_if_corrupt(&snap_d)?);
+            assert!(cont_world.engine.rebuild_topology_if_corrupt(&snap_d)?);
             let entries_d = SingleFileMessagePackBackingStore::new(
-                &cont_world.world.engine.options.topology_store,
+                &cont_world.engine.options.topology_store,
             )
             .pull_all_read_only_snapshot()?;
             assert!(
