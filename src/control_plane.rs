@@ -25044,6 +25044,10 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             Ok(routed)
         }
 
+        pub(super) fn stateful_continuity_at_warming() -> Result<RoutedWorld> {
+            stateful_routed_world(Odin::Unreachable, DeploymentPhase::Warming)
+        }
+
         pub(super) fn stateful_deploy_at_awaiting_ready() -> Result<RoutedWorld> {
             let routed = build_routed_world(
                 Odin::Unreachable,
@@ -29292,7 +29296,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         // Part D: archived failed CommandKind::Continuity in history.cc must keep
         // the incumbent Expected-only (no activation, no lease) on topology rebuild.
         {
-            let cont_world = route_proof::stateful_deploy_at_awaiting_ready()?;
+            let cont_world = route_proof::stateful_continuity_at_warming()?;
             let cont_inc = ControlSnapshot::read(&cont_world.world.state_store)?
                 .admitted
                 .into_iter()
