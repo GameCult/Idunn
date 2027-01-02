@@ -5294,6 +5294,65 @@ pub(crate) fn command_state(
     Ok(derived_command_status(&transactions))
 }
 
+/// Poll one submitted command across both `control.cc` and `history.cc`.
+/// `archive_terminal_transaction` moves terminal transactions and their
+/// consumed command out of `control.cc` into `history.cc`, so a missing
+/// resident command is only an error if it is absent from history as well.
+fn poll_submitted_command(store_path: &Path, command_id: &str) -> Result<Option<usize>> {
+    let snapshot = ControlSnapshot::read(store_path)?;
+    let resident_command = snapshot
+        .commands
+        .iter()
+        .any(|stored| stored.value.command_id == command_id);
+    let resident = snapshot.transaction_for_command(command_id);
+    let need_history =
+        !resident_command || resident.is_empty() || resident.iter().all(|value| value.is_terminal());
+    let archived = if need_history {
+        read_history_transactions(store_path)
+    } else {
+        Vec::new()
+    };
+    if !resident_command {
+        let archived_commands = read_history_commands(store_path);
+        ensure!(
+            archived_commands
+                .iter()
+                .any(|command| command.command_id == command_id)
+                || archived
+                    .iter()
+                    .any(|transaction| transaction.command_id == command_id),
+            "submitted deployment command disappeared"
+        );
+    }
+    let mut transactions = Vec::new();
+    let mut seen = BTreeSet::new();
+    for transaction in resident
+        .into_iter()
+        .chain(archived.iter().filter(|value| value.command_id == command_id))
+    {
+        if seen.insert(transaction.transaction_id.as_str()) {
+            transactions.push(transaction);
+        }
+    }
+    if !transactions.is_empty() && transactions.iter().all(|value| value.is_terminal()) {
+        if let Some(error) =
+            transactions
+                .iter()
+                .find_map(|transaction| match &transaction.completion {
+                    Some(TransactionCompletion::FailedBeforeFencing { error })
+                    | Some(TransactionCompletion::FailedAfterFencing { error, .. }) => {
+                        Some(error.as_str())
+                    }
+                    _ => None,
+                })
+        {
+            bail!("deployment failed: {error}")
+        }
+        return Ok(Some(transactions.len()));
+    }
+    Ok(None)
+}
+
 fn submit(
     store_path: &Path,
     kind: CommandKind,
@@ -5311,30 +5370,8 @@ fn submit(
     }
     let deadline = now.saturating_add(timeout_seconds.saturating_mul(1000));
     loop {
-        let snapshot = ControlSnapshot::read(store_path)?;
-        ensure!(
-            snapshot
-                .commands
-                .iter()
-                .any(|stored| stored.value.command_id == command_id),
-            "submitted deployment command disappeared"
-        );
-        let transactions = snapshot.transaction_for_command(&command_id);
-        if !transactions.is_empty() && transactions.iter().all(|value| value.is_terminal()) {
-            if let Some(error) =
-                transactions
-                    .iter()
-                    .find_map(|transaction| match &transaction.completion {
-                        Some(TransactionCompletion::FailedBeforeFencing { error })
-                        | Some(TransactionCompletion::FailedAfterFencing { error, .. }) => {
-                            Some(error.as_str())
-                        }
-                        _ => None,
-                    })
-            {
-                bail!("deployment failed: {error}")
-            }
-            println!("succeeded {} target(s)", transactions.len());
+        if let Some(count) = poll_submitted_command(store_path, &command_id)? {
+            println!("succeeded {count} target(s)");
             return Ok(());
         }
         if now_millis()? >= deadline {
@@ -5351,6 +5388,8 @@ pub(crate) fn status(
     command_id: Option<&str>,
 ) -> Result<()> {
     let snapshot = ControlSnapshot::read(store_path)?;
+    let now = now_millis()?;
+    let incidents = IncidentStore::new(incident_store).read();
     // Commands stay resident; their finished transactions do not. Without
     // history a completed command would report as though it had never run,
     // which is the operator surface R11 refused to trade away for a smaller
@@ -5445,13 +5484,18 @@ pub(crate) fn status(
                     transaction.owns_target(),
                     transaction.drains_incumbent()
                 )?;
+                if let Ok(records) = &incidents {
+                    for line in render_incidents(records, &transaction.transaction_id, now) {
+                        writeln!(out, "  {line}")?;
+                    }
+                }
             }
         }
     }
     // What supervision holds for each target: the union of the admitted
     // generations and the metered targets, so a target that has only been
     // deployed to (no generation yet) still shows what it has used.
-    for line in render_targets(&snapshot, incident_store, now_millis()?) {
+    for line in render_targets(&snapshot, incident_store, now) {
         writeln!(out, "{line}")?;
     }
     Ok(())
@@ -5461,8 +5505,9 @@ pub(crate) fn status(
 /// store that cannot be read costs the incident lines and nothing else.
 fn render_targets(snapshot: &ControlSnapshot, incident_store: &Path, now: u64) -> Vec<String> {
     let incidents = IncidentStore::new(incident_store).read();
+    let targets = supervised_targets(snapshot);
     let mut lines = Vec::new();
-    for target in supervised_targets(snapshot) {
+    for target in &targets {
         lines.extend(render_supervision(
             target,
             snapshot.admitted_for(target).map(|stored| &stored.value),
@@ -5471,6 +5516,22 @@ fn render_targets(snapshot: &ControlSnapshot, incident_store: &Path, now: u64) -
         ));
         if let Ok(records) = &incidents {
             lines.extend(render_incidents(records, target, now));
+        }
+    }
+    if let Ok(records) = &incidents {
+        // OperatorRequired incidents are keyed by transaction id rather than
+        // target name, so render any open unmatched ones prominently.
+        for record in records.iter().filter(|record| {
+            record.condition == IncidentCondition::OperatorRequired
+                && record.is_open()
+                && !targets.contains(record.subject.as_str())
+        }) {
+            lines.push(format!(
+                "incident {} subject {} opened-at {}",
+                record.condition.name(),
+                record.subject,
+                record.opened_at_unix_millis
+            ));
         }
     }
     if let Err(error) = &incidents {
@@ -10873,22 +10934,36 @@ impl Engine {
             &current.value.post_fencing_abort,
             "post-fencing abort intent",
         )?;
+        let mut route_error = None;
         if abort.route_restoration == CleanupEvidence::Pending {
-            let preflight = required(&current.value.route_preflight, "route preflight receipt")?;
-            let binding = current.value.plan.as_ref().unwrap().parsed_inputs()?.1;
-            let driver =
-                self.route_driver(binding.route.context("routed plan has no route binding")?);
-            driver
-                .withdraw_candidate_membership(
-                    preflight,
-                    &self.route_gate(&current.value.target, current.value.command_kind),
-                )
-                .context("restoring the route the candidate found")?;
-            return self.persist_same_phase(current, |next| {
-                next.post_fencing_abort.as_mut().unwrap().route_restoration =
-                    CleanupEvidence::Complete;
-                Ok(())
-            });
+            let restored = (|| -> Result<()> {
+                let preflight =
+                    required(&current.value.route_preflight, "route preflight receipt")?;
+                let binding = current.value.plan.as_ref().unwrap().parsed_inputs()?.1;
+                let driver = self
+                    .route_driver(binding.route.context("routed plan has no route binding")?);
+                driver
+                    .withdraw_candidate_membership(
+                        preflight,
+                        &self.route_gate(&current.value.target, current.value.command_kind),
+                    )
+                    .context("restoring the route the candidate found")
+            })();
+            match restored {
+                Ok(()) => {
+                    return self.persist_same_phase(current, |next| {
+                        next.post_fencing_abort.as_mut().unwrap().route_restoration =
+                            CleanupEvidence::Complete;
+                        Ok(())
+                    });
+                }
+                Err(error) => {
+                    // Keep route_restoration Pending so nginx/ufw retries remain
+                    // truthful, but do not let a down nginx wedge lease withdrawal,
+                    // candidate stop, or topology reconciliation behind it.
+                    route_error = Some(error);
+                }
+            }
         }
         if abort.lease_withdrawal == CleanupEvidence::Pending {
             let expected = required(&current.value.expected, "Expected projection")?;
@@ -11008,6 +11083,9 @@ impl Engine {
                     CleanupEvidence::Complete;
                 Ok(())
             });
+        }
+        if let Some(error) = route_error {
+            return Err(error);
         }
         ensure!(
             abort.is_complete(),
@@ -11250,7 +11328,9 @@ fn post_fencing_abort_intent(
 ) -> PostFencingAbort {
     PostFencingAbort {
         error: bounded_detail(error),
-        route_restoration: if transaction.route_preflight.is_some() {
+        route_restoration: if transaction.route_preflight.is_some()
+            && transaction.phase >= DeploymentPhase::Routing
+        {
             CleanupEvidence::Pending
         } else {
             CleanupEvidence::Skipped
@@ -25399,6 +25479,37 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             Ok(())
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn failed_route_restoration_does_not_block_candidate_cleanup_or_topology_reconciliation()
+        -> Result<()> {
+            let routed = routed_world(Odin::Unreachable, 1, DeploymentPhase::Fencing, false)?;
+            routed.stub.set_state("active");
+            routed.run_to_routing()?;
+            routed.promote()?;
+            routed.world.route_stubs.refuse_ufw_deletes()?;
+            let stops_before = routed.workload.stops.load(Ordering::SeqCst);
+            routed
+                .world
+                .engine
+                .begin_post_fencing_abort(&resident(&routed.world)?, anyhow!("nginx down"))?;
+            for _ in 0..8 {
+                routed.resume()?;
+            }
+            let abort = routed
+                .transaction()?
+                .post_fencing_abort
+                .context("abort missing")?;
+            assert_eq!(abort.route_restoration, CleanupEvidence::Pending);
+            assert_eq!(abort.candidate_cleanup, CleanupEvidence::Complete);
+            assert_eq!(abort.topology_reconciliation, CleanupEvidence::Complete);
+            assert!(
+                routed.workload.stops.load(Ordering::SeqCst) > stops_before,
+                "abandoned candidate was not stopped while route restoration was failing"
+            );
+            Ok(())
+        }
+
         /// A record lifted from before deadlines existed is timed once, from
         /// the first time the resolver sees it, and never again.
         #[test]
@@ -25993,8 +26104,14 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 .engine
                 .begin_post_fencing_abort(&resident(&routed.world)?, anyhow!("{error}"))?;
             routed.resume()?;
-            let aborting = routed.transaction()?.post_fencing_abort.context("no abort")?;
-            assert_eq!(aborting.route_restoration, CleanupEvidence::Complete);
+            let tx = routed.transaction()?;
+            let aborting = tx.post_fencing_abort.context("no abort")?;
+            let expected_route = if tx.phase >= DeploymentPhase::Routing {
+                CleanupEvidence::Complete
+            } else {
+                CleanupEvidence::Skipped
+            };
+            assert_eq!(aborting.route_restoration, expected_route);
             assert_eq!(aborting.candidate_cleanup, CleanupEvidence::Pending);
             pass_deadline(&routed.world)
         }
@@ -28073,4 +28190,151 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         Ok(())
     }
     // END static-release tests
+
+    #[test]
+    fn poll_submitted_command_reads_archived_terminal_outcomes() -> Result<()> {
+        let world = EngineFixture::new()?;
+        let store = &world.state_store;
+        let tx = terminal_transaction("odin")?;
+        let cmd = DeploymentCommand {
+            schema_version: DEPLOYMENT_COMMAND_SCHEMA.into(),
+            command_id: tx.command_id.clone(),
+            kind: tx.command_kind,
+            selector: "odin".into(),
+            requested_by: "operator".into(),
+            requested_at_unix_millis: tx.created_at_unix_millis,
+        };
+        let tx_env = transaction_envelope(&tx, tx.updated_at_unix_millis)?;
+        let cmd_env = command_envelope(&cmd, cmd.requested_at_unix_millis)?;
+        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(cmd_env)?;
+        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(tx_env.clone())?;
+        archive_terminal_transaction(store, &tx_env)?;
+        assert_eq!(poll_submitted_command(store, &cmd.command_id)?, Some(1));
+
+        let failed_cmd = DeploymentCommand {
+            schema_version: DEPLOYMENT_COMMAND_SCHEMA.into(),
+            command_id: "up-archived-fail".into(),
+            kind: CommandKind::Deploy,
+            selector: "service".into(),
+            requested_by: "operator".into(),
+            requested_at_unix_millis: 120,
+        };
+        let mut failed_tx =
+            DeploymentTransaction::new(&failed_cmd, "service".into(), 0, None, 120)?;
+        failed_tx.pre_fencing_abort = Some(PreFencingAbort {
+            error: "boom".into(),
+            candidate_cleanup: CleanupEvidence::Skipped,
+            topology_reconciliation: CleanupEvidence::Skipped,
+            source_cleanup: CleanupEvidence::Complete,
+        });
+        failed_tx.last_error = Some("boom".into());
+        failed_tx.enter_phase(DeploymentPhase::Complete, 130);
+        failed_tx.completion = Some(TransactionCompletion::FailedBeforeFencing {
+            error: "boom".into(),
+        });
+        let failed_tx_env = transaction_envelope(&failed_tx, 130)?;
+        let failed_cmd_env = command_envelope(&failed_cmd, 120)?;
+        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(failed_cmd_env)?;
+        SingleFileMessagePackBackingStore::new(store).insert_entry_if_absent(failed_tx_env.clone())?;
+        archive_terminal_transaction(store, &failed_tx_env)?;
+        let err = poll_submitted_command(store, &failed_cmd.command_id).unwrap_err();
+        assert!(format!("{err:#}").contains("deployment failed: boom"), "{err:#}");
+
+        let missing = poll_submitted_command(store, "up-never-existed").unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("submitted deployment command disappeared"),
+            "{missing:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_fencing_abort_intent_skips_route_restoration_before_routing() -> Result<()> {
+        let cmd = command(CommandKind::Deploy);
+        let mut tx = DeploymentTransaction::new(&cmd, "service".into(), 0, None, 100)?;
+        tx.route_preflight = Some(RoutePreflightReceipt {
+            route_id: "route-a".into(),
+            candidate_runtime_instance_id: format!("sha256-{}", "a".repeat(64)),
+            candidate_membership_sha256: format!("sha256-{}", "b".repeat(64)),
+            incumbent_runtime_instance_id: None,
+            incumbent_membership_sha256: None,
+            incumbent_configuration: None,
+        });
+        for phase in [
+            DeploymentPhase::Fencing,
+            DeploymentPhase::Leasing,
+            DeploymentPhase::AwaitingReady,
+        ] {
+            tx.phase = phase;
+            assert_eq!(
+                post_fencing_abort_intent(&tx, "pre-route fail").route_restoration,
+                CleanupEvidence::Skipped,
+                "{phase:?}"
+            );
+        }
+        tx.phase = DeploymentPhase::Routing;
+        assert_eq!(
+            post_fencing_abort_intent(&tx, "routing fail").route_restoration,
+            CleanupEvidence::Pending
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_renders_open_transaction_keyed_operator_required_incidents() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = temp.path().join("control.cc");
+        let incidents = temp.path().join("incidents.cc");
+        let now = now_millis()?;
+        let cmd = DeploymentCommand {
+            schema_version: DEPLOYMENT_COMMAND_SCHEMA.into(),
+            command_id: "up-op-req".into(),
+            kind: CommandKind::Deploy,
+            selector: "service".into(),
+            requested_by: "operator".into(),
+            requested_at_unix_millis: now,
+        };
+        let tx = DeploymentTransaction::new(&cmd, "service".into(), 0, None, now)?;
+        SingleFileMessagePackBackingStore::new(&store)
+            .insert_entry_if_absent(command_envelope(&cmd, now)?)?;
+        SingleFileMessagePackBackingStore::new(&store)
+            .insert_entry_if_absent(transaction_envelope(&tx, now)?)?;
+        IncidentStore::new(&incidents).open(
+            IncidentCondition::OperatorRequired,
+            &tx.transaction_id,
+            now,
+        )?;
+        IncidentStore::new(&incidents).open(
+            IncidentCondition::OperatorRequired,
+            "tx-closed",
+            now.saturating_sub(10),
+        )?;
+        IncidentStore::new(&incidents).close(
+            IncidentCondition::OperatorRequired,
+            "tx-closed",
+            CloseReason::Recovered,
+            now,
+        )?;
+
+        let mut full = Vec::new();
+        status(&mut full, &store, &incidents, None)?;
+        let full = String::from_utf8(full)?;
+        assert!(
+            full.contains(&format!(
+                "incident operator-required subject {} opened-at {now}",
+                tx.transaction_id
+            )),
+            "{full}"
+        );
+        assert!(!full.contains("subject tx-closed"), "{full}");
+
+        let mut one = Vec::new();
+        status(&mut one, &store, &incidents, Some(&cmd.command_id))?;
+        let one = String::from_utf8(one)?;
+        assert!(
+            one.contains(&format!("    incident operator-required opened-at {now}")),
+            "{one}"
+        );
+        Ok(())
+    }
 }
