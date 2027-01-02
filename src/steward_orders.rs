@@ -793,6 +793,36 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
         if is_host_name(target) {
             return Ok(Some(refused(target, Via::Host)));
         }
+        if facts.identities().any(|identity| identity == target) {
+            continue;
+        }
+        // One-hop inspection of the unit triggered/named by this timer, socket, or path.
+        let target_facts = systemd.show(target)?;
+        ensure!(
+            !target_facts.not_found,
+            "systemd has no usable triggered unit to check"
+        );
+        for name in target_facts.identities() {
+            if is_refused_name(name) {
+                return Ok(Some(refused(name, Via::Alias)));
+            }
+            if is_host_name(name) {
+                return Ok(Some(refused(name, Via::Host)));
+            }
+        }
+        if !target_facts.on_end.is_empty() {
+            return Ok(Some(refused(target, Via::OnEnd)));
+        }
+        if let Some(bound) = target_facts
+            .bound_by
+            .first()
+            .or_else(|| target_facts.propagates_stop_to.first())
+        {
+            return Ok(Some(refused(bound, Via::Bound)));
+        }
+        if target_facts.stop_when_unneeded {
+            return Ok(Some(refused(target, Via::Bound)));
+        }
     }
     if facts.stop_when_unneeded {
         return Ok(Some(refused(unit, Via::Bound)));
@@ -3260,7 +3290,70 @@ mod tests {
         }
 
         h.describe("benign.timer", &[("Triggers", "apt-daily.service")]);
+        h.describe("apt-daily.service", &[]);
         assert_eq!(outcome_of_unit(&h, Verb::Start, "benign.timer"), Outcome::Ran);
+
+        // One-hop inspection of triggered/Unit targets catches hidden refusals.
+        h.describe("aliased.timer", &[("Triggers", "innocent.service")]);
+        h.describe("innocent.service", &[("Names", "innocent.service idunn-yggdrasil.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "aliased.timer"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "idunn-yggdrasil.service".into(),
+                via: Via::Alias
+            })
+        );
+
+        h.describe("ending.timer", &[("Triggers", "rebooter.service")]);
+        h.describe("rebooter.service", &[("FailureAction", "reboot")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "ending.timer"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "rebooter.service".into(),
+                via: Via::OnEnd
+            })
+        );
+
+        h.describe("bound.path", &[("Unit", "holder-bound.service")]);
+        h.describe("holder-bound.service", &[("BoundBy", "other.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "bound.path"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "other.service".into(),
+                via: Via::Bound
+            })
+        );
+
+        h.describe("prop.path", &[("Unit", "prop-target.service")]);
+        h.describe("prop-target.service", &[("PropagatesStopTo", "vital.service")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "prop.path"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "vital.service".into(),
+                via: Via::Bound
+            })
+        );
+
+        h.describe("unneeded.timer", &[("Triggers", "ephemeral-t.service")]);
+        h.describe("ephemeral-t.service", &[("StopWhenUnneeded", "yes")]);
+        assert_eq!(
+            outcome_of_unit(&h, Verb::Start, "unneeded.timer"),
+            Outcome::Refused(Refused::AlwaysRefused {
+                unit: "ephemeral-t.service".into(),
+                via: Via::Bound
+            })
+        );
+
+        h.describe("masked.timer", &[("Triggers", "masked-t.service")]);
+        h.describe("masked-t.service", &[("LoadState", "masked")]);
+        assert!(matches!(
+            outcome_of_unit(&h, Verb::Start, "masked.timer"),
+            Outcome::Failed { .. }
+        ));
+
+        // Self-reference does not loop or double-show itself.
+        h.describe("selfref.service", &[("Unit", "selfref.service")]);
+        assert_eq!(outcome_of_unit(&h, Verb::Start, "selfref.service"), Outcome::Ran);
     }
 
     #[test]

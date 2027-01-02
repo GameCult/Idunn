@@ -40,12 +40,15 @@ ProtectHome=yes
 ProtectSystem=strict
 # Its own order store, and the control store a deploy order commits a command
 # to (CultCache needs the directory writable for atomic temp files and its lock).
-# The daemon's service identity, frozen sources, and staging directories are
-# masked off explicitly so a compromised order process cannot read or replace
-# them. Transient units started with systemd-run run in the manager's namespace,
-# so packages and units are not limited by this list.
+# Frozen sources and staging are masked off as directories. NOTE: protecting
+# idunn-service-identity.cc with single-file InaccessiblePaths is best-effort
+# only because systemd establishes mounts at namespace setup and rename() inside
+# a writable parent directory detaches single-file bind mounts; strong isolation
+# requires moving the identity store into its own dedicated subdirectory.
+# Transient units started with systemd-run run in the manager's namespace, so
+# packages and units are not limited by this list.
 ReadWritePaths=/var/lib/gamecult/idunn-orders /var/lib/gamecult/idunn
-InaccessiblePaths=-/var/lib/gamecult/idunn/idunn-service-identity.cc -/var/lib/gamecult/idunn/idunn-service-identity.cc.lock -/var/lib/gamecult/idunn/sources -/var/lib/gamecult/idunn/staging
+InaccessiblePaths=-/var/lib/gamecult/idunn/sources -/var/lib/gamecult/idunn/staging
 
 [Install]
 WantedBy=multi-user.target
