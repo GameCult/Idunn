@@ -5078,6 +5078,58 @@ fn read_history_commands(state_store: &Path) -> Vec<DeploymentCommand> {
         .collect()
 }
 
+/// Strict history read for `poll_submitted_command`: returns empty only when
+/// `history.cc` does not exist (`NotFound`), and propagates any I/O or decode
+/// error so wait loops fail loudly instead of reporting false `succeeded` or
+/// false `disappeared`.
+fn read_history_for_poll(
+    state_store: &Path,
+) -> Result<(Vec<DeploymentCommand>, Vec<DeploymentTransaction>)> {
+    let path = history_store_path(state_store);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Idunn cannot inspect {}", path.display()));
+        }
+    }
+    let envelopes = SingleFileMessagePackBackingStore::new(&path)
+        .pull_all_read_only_snapshot()
+        .with_context(|| format!("Idunn cannot read {}", path.display()))?;
+    let mut commands = Vec::new();
+    for envelope in envelopes
+        .iter()
+        .filter(|envelope| envelope.r#type == DeploymentCommand::TYPE)
+    {
+        let command = rmp_serde::from_slice::<DeploymentCommand>(&envelope.payload).with_context(
+            || {
+                format!(
+                    "Idunn cannot decode archived command {} from {}",
+                    envelope.key,
+                    path.display()
+                )
+            },
+        )?;
+        commands.push(command);
+    }
+    let (transactions, undecodable) = decode_history_transactions(envelopes);
+    if !undecodable.is_empty() {
+        let keys = undecodable
+            .iter()
+            .map(|(key, error)| format!("{key} ({error})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "Idunn cannot decode {} archived transaction(s) from {}: {keys}",
+            undecodable.len(),
+            path.display()
+        );
+    }
+    Ok((commands, transactions))
+}
+
 fn replace_transaction(
     store_path: &Path,
     current: &Stored<DeploymentTransaction>,
@@ -5307,13 +5359,12 @@ fn poll_submitted_command(store_path: &Path, command_id: &str) -> Result<Option<
     let resident = snapshot.transaction_for_command(command_id);
     let need_history =
         !resident_command || resident.is_empty() || resident.iter().all(|value| value.is_terminal());
-    let archived = if need_history {
-        read_history_transactions(store_path)
+    let (archived_commands, archived) = if need_history {
+        read_history_for_poll(store_path)?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     if !resident_command {
-        let archived_commands = read_history_commands(store_path);
         ensure!(
             archived_commands
                 .iter()
@@ -6677,11 +6728,13 @@ fn boot(options: RuntimeOptions) -> Result<(ProcessLock, Engine)> {
             .with_context(|| format!("creating Idunn directory {}", directory.display()))?;
     }
     for path in [&options.topology_store, &options.incident_store] {
-        let directory = if path.extension().is_some() {
-            path.parent()
-                .context("configured Idunn projection path has no parent")?
+        let parent = path
+            .parent()
+            .context("configured Idunn projection path has no parent")?;
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
         } else {
-            path.as_path()
+            parent
         };
         ensure_traversable_dir(directory).with_context(|| {
             format!("creating Idunn projection directory {}", directory.display())
@@ -28229,6 +28282,51 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         assert!(
             format!("{missing:#}").contains("submitted deployment command disappeared"),
             "{missing:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn poll_submitted_command_fails_loudly_on_corrupt_history() -> Result<()> {
+        let world = EngineFixture::new()?;
+        let store = &world.state_store;
+        let history = history_store_path(store);
+
+        // Unreadable/corrupt history.cc must not collapse into "disappeared".
+        std::fs::write(&history, b"not a valid cultcache store")?;
+        let err = poll_submitted_command(store, "up-any").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            !message.contains("submitted deployment command disappeared"),
+            "corrupt history falsely reported disappeared: {message}"
+        );
+        assert!(message.contains("Idunn cannot read"), "{message}");
+
+        // An undecodable transaction envelope in history.cc must fail loudly
+        // instead of letting a resident terminal transaction decide the outcome.
+        std::fs::remove_file(&history)?;
+        let (tx, cmd) = terminal_transaction_with_command("odin")?;
+        SingleFileMessagePackBackingStore::new(store)
+            .insert_entry_if_absent(command_envelope(&cmd, cmd.requested_at_unix_millis)?)?;
+        SingleFileMessagePackBackingStore::new(store)
+            .insert_entry_if_absent(transaction_envelope(&tx, tx.updated_at_unix_millis)?)?;
+        let bad_tx_env = typed_envelope(
+            "tx-corrupt",
+            DeploymentTransaction::TYPE,
+            DEPLOYMENT_TRANSACTION_SCHEMA,
+            &"not a transaction",
+            cmd.requested_at_unix_millis,
+        )?;
+        SingleFileMessagePackBackingStore::new(&history).insert_entry_if_absent(bad_tx_env)?;
+        let err = poll_submitted_command(store, &cmd.command_id).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Idunn cannot decode 1 archived transaction"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("sealed source vanished"),
+            "returned resident outcome despite corrupt history: {message}"
         );
         Ok(())
     }
