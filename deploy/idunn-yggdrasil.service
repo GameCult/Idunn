@@ -71,7 +71,6 @@ ReadWritePaths=/etc/gamecult/idunn
 ReadWritePaths=/etc/nginx/idunn-stream-routes
 # ufw keeps its rule files under /etc/ufw; the route driver owns one allow per
 # routed stable endpoint and writes it through ufw.
-ReadWritePaths=/etc/systemd/system
 ReadWritePaths=/etc/ufw
 # idunn-projection is deliberately outside Idunn's own 0750 directory: the
 # topology store is Idunn's *published* surface, and every managed target must

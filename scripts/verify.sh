@@ -7,4 +7,5 @@
 set -euo pipefail
 cargo check --locked --target x86_64-pc-windows-gnu --bin idunn-host
 cargo check --locked --target x86_64-pc-windows-gnu --lib --tests
+cargo check --locked --bins
 cargo test --locked --lib
