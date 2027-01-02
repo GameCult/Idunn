@@ -29372,7 +29372,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 .expect("command present");
             let mut next_cmd = stored_cmd.value.clone();
             next_cmd.kind = CommandKind::Continuity;
-            let cmd_env = command_envelope(&next_cmd, next_cmd.submitted_at_unix_millis)?;
+            let cmd_env = command_envelope(&next_cmd, next_cmd.requested_at_unix_millis)?;
             ensure!(
                 SingleFileMessagePackBackingStore::new(&cont_lease.world.state_store)
                     .compare_exchange(
