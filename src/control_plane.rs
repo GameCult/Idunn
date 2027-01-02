@@ -29367,6 +29367,9 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
             let stored = resident_id(&cont_lease.world, &cand_tx.transaction_id)?;
             let mut next = stored.value.clone();
             next.command_kind = CommandKind::Continuity;
+            next.lifecycle_authorized_at_unix_millis = Some(next.updated_at_unix_millis);
+            next.deployment_admitted_at_unix_millis = None;
+            next.deployment_authorization = None;
             next.post_fencing_abort = Some(PostFencingAbort {
                 error: "simulated continuity abort with pending lease withdrawal".to_string(),
                 route_restoration: CleanupEvidence::Complete,
