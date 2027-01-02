@@ -163,10 +163,12 @@ fn is_host_name(name: &str) -> bool {
         || lower.ends_with(".mount")
 }
 
-/// Dependency-edge check for triggered units (`Requires`/`Wants`/`Conflicts`/
-/// `PartOf`/`BindsTo`): refuses host services and destructive power/recovery
-/// targets without rejecting standard `DefaultDependencies=yes` edges to
-/// `sysinit.target`, `shutdown.target`, `network-online.target`, or `*.mount`.
+/// Positive-activation dependency-edge check for triggered units
+/// (`Requires`/`Wants`/`BindsTo`): refuses host services and destructive
+/// power/recovery targets without rejecting standard `DefaultDependencies=yes`
+/// edges to `sysinit.target`, `network-online.target`, or `*.mount`.
+/// (`shutdown.target` is refused on positive-activation edges in `refusal_for`
+/// and exempted only on `Conflicts`/`PartOf`.)
 fn is_refused_dep(name: &str) -> bool {
     is_host_service_or_destructive(&name.to_ascii_lowercase())
 }
@@ -918,7 +920,12 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
         if !target_facts.upholds.is_empty() {
             return Ok(Some(refused(&target, Via::Upholds)));
         }
-        for dep in target_facts.requires.iter().chain(target_facts.wants.iter()) {
+        for dep in target_facts
+            .requires
+            .iter()
+            .chain(target_facts.wants.iter())
+            .chain(target_facts.binds_to.iter())
+        {
             if is_refused_name(dep) {
                 return Ok(Some(refused(dep, Via::Alias)));
             }
@@ -930,7 +937,6 @@ fn refusal_for(systemd: &dyn Systemd, unit: &str, verb: Verb) -> Result<Option<R
             .conflicts
             .iter()
             .chain(target_facts.part_of.iter())
-            .chain(target_facts.binds_to.iter())
         {
             if is_refused_name(dep) {
                 return Ok(Some(refused(dep, Via::Alias)));
@@ -4597,5 +4603,66 @@ mod tests {
             Response::Refused(Refusal::new("queue", Code::Unavailable))
         );
         assert_eq!(h.ctx.store.ledger().unwrap().orders.len(), ORDER_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn triggered_unit_dependency_edge_direction_matrix() {
+        let h = harness();
+        // Positive-activation edges to shutdown.target MUST be refused (BindsTo, Requires, Wants).
+        for (idx, prop) in ["BindsTo", "Requires", "Wants"].iter().enumerate() {
+            let timer = format!("pos-shutdown-{idx}.timer");
+            let svc = format!("pos-shutdown-{idx}.service");
+            h.describe(&timer, &[("Triggers", &svc)]);
+            h.describe(&svc, &[(prop, "shutdown.target")]);
+            assert!(
+                matches!(
+                    refusal_for(h.systemd.as_ref(), &timer, Verb::Start).unwrap(),
+                    Some(Refused::AlwaysRefused { via: Via::Host, .. })
+                ),
+                "{prop}=shutdown.target must be refused as Host"
+            );
+        }
+
+        // Standard DefaultDependencies=yes edges (Conflicts=shutdown.target, PartOf=shutdown.target,
+        // Requires=sysinit.target, Wants=network-online.target, Requires=var.mount) MUST be allowed.
+        h.describe("std-default.timer", &[("Triggers", "std-default.service")]);
+        h.describe(
+            "std-default.service",
+            &[
+                ("Conflicts", "shutdown.target"),
+                ("PartOf", "shutdown.target"),
+                ("Requires", "sysinit.target var.mount"),
+                ("Wants", "network-online.target"),
+            ],
+        );
+        assert_eq!(
+            refusal_for(h.systemd.as_ref(), "std-default.timer", Verb::Start).unwrap(),
+            None,
+            "standard DefaultDependencies=yes triggered service must be allowed"
+        );
+
+        // Destructive/boot-sync/mount edges on Conflicts/PartOf MUST be refused.
+        for (idx, (prop, dep)) in [
+            ("Conflicts", "network-online.target"),
+            ("Conflicts", "var.mount"),
+            ("PartOf", "sysinit.target"),
+            ("Conflicts", "reboot.target"),
+            ("PartOf", "ssh.service"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let timer = format!("neg-edge-{idx}.timer");
+            let svc = format!("neg-edge-{idx}.service");
+            h.describe(&timer, &[("Triggers", &svc)]);
+            h.describe(&svc, &[(prop, dep)]);
+            assert!(
+                matches!(
+                    refusal_for(h.systemd.as_ref(), &timer, Verb::Start).unwrap(),
+                    Some(Refused::AlwaysRefused { via: Via::Host, .. })
+                ),
+                "{prop}={dep} must be refused as Host"
+            );
+        }
     }
 }

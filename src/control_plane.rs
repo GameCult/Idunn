@@ -6743,16 +6743,47 @@ impl Engine {
             Option<&IdunnProcessWriteLeaseRecord>,
         )> = Vec::new();
         for generation in &snapshot.admitted {
+            let mut demoted_by_abort = false;
+            let mut fenced_by_deploy = false;
+            for stored in &snapshot.transactions {
+                let tx = &stored.value;
+                if tx.is_terminal()
+                    || tx.command_kind != CommandKind::Deploy
+                    || tx.incumbent_generation_id.as_deref()
+                        != Some(generation.value.generation_id.as_str())
+                {
+                    continue;
+                }
+                if tx
+                    .post_fencing_abort
+                    .as_ref()
+                    .is_some_and(|a| a.topology_reconciliation == CleanupEvidence::Complete)
+                {
+                    demoted_by_abort = true;
+                }
+                if tx
+                    .fencing
+                    .as_ref()
+                    .is_some_and(incumbent_was_stopped_during_fencing)
+                {
+                    fenced_by_deploy = true;
+                }
+            }
             match self.provider_anchor_for_plan(&generation.value.plan) {
                 Ok(anchor) => {
                     let idx = anchors.len();
                     anchors.push(anchor);
-                    entries.push((
-                        &generation.value.expected,
-                        idx,
-                        Some(&generation.value.activation),
-                        generation.value.leasing.lease(),
-                    ));
+                    let (activation, lease) = if demoted_by_abort {
+                        (None, None)
+                    } else if fenced_by_deploy {
+                        (Some(&generation.value.activation), None)
+                    } else {
+                        (
+                            Some(&generation.value.activation),
+                            generation.value.leasing.lease(),
+                        )
+                    };
+                    entries.push((&generation.value.expected, idx, activation, lease));
                 }
                 Err(error) => eprintln!(
                     "Idunn skipped admitted {} during topology rebuild because its provider anchor could not be read: {error:#}",
@@ -28893,6 +28924,97 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
         assert_eq!(
             quarantined_count, 1,
             "corrupt topology.cc must be preserved as a quarantined sibling file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_topology_rebuild_respects_fenced_incumbent_and_post_fencing_abort_cleanup() -> Result<()> {
+        let world = EngineFixture::with_workload(Arc::new(StillWorkload))?;
+        let incumbent = admit_incumbent(&world)?;
+        let deploy = seeded_transaction(
+            &world,
+            DeploymentPhase::Fencing,
+            CommandKind::Deploy,
+            Some(&incumbent),
+        )?;
+        let incumbent_key = format!(
+            "{}@{}",
+            incumbent.expected.target,
+            incumbent.expected.canonical_sha256()?
+        );
+        let candidate_expected = deploy
+            .expected
+            .as_ref()
+            .expect("seeded deploy carries expected")
+            .clone();
+        let candidate_key = format!(
+            "{}@{}",
+            candidate_expected.target,
+            candidate_expected.canonical_sha256()?
+        );
+
+        // Part A: live Deploy that fenced the incumbent must NOT resurrect the incumbent's
+        // revoked write lease when topology.cc is rebuilt.
+        {
+            let stored = resident_id(&world, &deploy.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.fencing = Some(FencingEvidence::Revoked {
+                incumbent_lease_sha256: Some("sha256-incumbent-lease".to_string()),
+                candidate_lease_path_verified_empty: true,
+            });
+            replace_transaction(&world.state_store, &stored, &next)?;
+        }
+        std::fs::write(&world.engine.options.topology_store, b"corrupt part A")?;
+        let snapshot_a = ControlSnapshot::read(&world.state_store)?;
+        assert!(world.engine.rebuild_topology_if_corrupt(&snapshot_a)?);
+        let entries_a = SingleFileMessagePackBackingStore::new(&world.engine.options.topology_store)
+            .pull_all_read_only_snapshot()?;
+        assert!(
+            !entries_a.iter().any(|e| {
+                e.key == incumbent_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+            }),
+            "fenced incumbent lease must never be resurrected on topology rebuild"
+        );
+
+        // Part B: live Deploy in post_fencing_abort with topology_reconciliation == Complete
+        // (still non-terminal because source_cleanup == Pending) must keep candidate K2 absent
+        // and keep incumbent G1 demoted to Expected-only (no activation, no lease).
+        {
+            let stored = resident_id(&world, &deploy.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.post_fencing_abort = Some(PostFencingAbort {
+                error: "simulated post-fencing abort".to_string(),
+                route_restoration: CleanupEvidence::Complete,
+                lease_withdrawal: CleanupEvidence::Complete,
+                candidate_cleanup: CleanupEvidence::Complete,
+                topology_reconciliation: CleanupEvidence::Complete,
+                source_cleanup: CleanupEvidence::Pending,
+            });
+            replace_transaction(&world.state_store, &stored, &next)?;
+        }
+        std::fs::write(&world.engine.options.topology_store, b"corrupt part B")?;
+        let snapshot_b = ControlSnapshot::read(&world.state_store)?;
+        assert!(world.engine.rebuild_topology_if_corrupt(&snapshot_b)?);
+        let entries_b = SingleFileMessagePackBackingStore::new(&world.engine.options.topology_store)
+            .pull_all_read_only_snapshot()?;
+        assert!(
+            !entries_b.iter().any(|e| e.key == candidate_key),
+            "aborted candidate K2 must not be re-asserted after topology_reconciliation == Complete"
+        );
+        assert!(
+            entries_b.iter().any(|e| {
+                e.key == incumbent_key && e.r#type == IdunnExpectedIncarnationRecord::TYPE
+            }),
+            "demoted incumbent G1 Expected record must remain"
+        );
+        assert!(
+            !entries_b.iter().any(|e| {
+                e.key == incumbent_key
+                    && (e.r#type == IdunnRuntimeActivationRecord::TYPE
+                        || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
+            }),
+            "demoted incumbent G1 must remain Expected-only (no activation or lease)"
         );
         Ok(())
     }
