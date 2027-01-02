@@ -6715,6 +6715,15 @@ impl Engine {
             next.updated_at_unix_millis = now;
             next.retime(now);
             replace_transaction(&self.options.state_store, stored, &next)?;
+            if let Some(lease) = next
+                .leasing
+                .as_ref()
+                .and_then(LeasingEvidence::issued_lease)
+            {
+                let _ = self
+                    .topology()
+                    .publish_process_write_lease(expected, activation, lease);
+            }
             Ok(true)
         })();
         match lifted {
@@ -6732,9 +6741,13 @@ impl Engine {
     /// active transactions so corruption can never permanently halt continuity.
     fn rebuild_topology_if_corrupt(&self, snapshot: &ControlSnapshot) -> Result<bool> {
         let topology = self.topology();
-        let Some(quarantined) = topology.quarantine_corrupt_store()? else {
+        if !topology.is_corrupt() {
             return Ok(false);
-        };
+        }
+        // Fail closed on unreadable/corrupt/partially-undecodable history.cc
+        // BEFORE quarantining topology.cc so no ENOENT window or rename churn
+        // occurs while history.cc is broken.
+        let (_, history_transactions) = read_history_for_poll(&self.options.state_store)?;
         let mut anchors: Vec<ServiceIdentityTrustAnchor> = Vec::new();
         let mut entries: Vec<(
             &IdunnExpectedIncarnationRecord,
@@ -6742,13 +6755,6 @@ impl Engine {
             Option<&IdunnRuntimeActivationRecord>,
             Option<&IdunnProcessWriteLeaseRecord>,
         )> = Vec::new();
-        let history_transactions = match read_history_for_poll(&self.options.state_store) {
-            Ok((_, transactions)) => transactions,
-            Err(error) => {
-                let _ = std::fs::rename(&quarantined, topology.projection_store_path());
-                return Err(error);
-            }
-        };
         for generation in &snapshot.admitted {
             let mut demoted_by_abort = false;
             let mut fenced_by_deploy = false;
@@ -6856,9 +6862,7 @@ impl Engine {
                             .is_some()
                             .then_some(tx.activation.as_ref())
                             .flatten();
-                        let lease_withdrawn = tx.post_fencing_abort.as_ref().is_some_and(|a| {
-                            !is_continuity || a.lease_withdrawal == CleanupEvidence::Complete
-                        });
+                        let lease_withdrawn = tx.post_fencing_abort.is_some();
                         let lease = (!lease_withdrawn)
                             .then(|| tx.leasing.as_ref().and_then(LeasingEvidence::lease))
                             .flatten();
@@ -6880,6 +6884,9 @@ impl Engine {
                 lease,
             })
             .collect();
+        let Some(quarantined) = topology.quarantine_corrupt_store()? else {
+            return Ok(false);
+        };
         if let Err(error) = topology.write_rebuilt_snapshot(&incarnations) {
             let _ = std::fs::rename(&quarantined, topology.projection_store_path());
             return Err(error);
@@ -29341,6 +29348,130 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                             || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
                 }),
                 "Part D: archived failed Continuity in history.cc must never resurrect dead activation or lease"
+            );
+        }
+
+        // Part A3b: stateful CommandKind::Continuity in post_fencing_abort with
+        // lease_withdrawal == Pending must also strip its candidate write lease.
+        {
+            let mut cont_lease = StatefulContinuityFixture::new()?;
+            let (cand_tx, _inc_key) = cont_lease.enter_candidate_leased()?;
+            let cand_expected = cand_tx.expected.as_ref().unwrap();
+            let cand_key = format!(
+                "{}@{}",
+                cand_expected.target,
+                cand_expected.canonical_sha256()?
+            );
+            let stored = resident_id(&cont_lease.world, &cand_tx.transaction_id)?;
+            let mut next = stored.value.clone();
+            next.command_kind = CommandKind::Continuity;
+            next.post_fencing_abort = Some(PostFencingAbort {
+                error: "simulated continuity abort with pending lease withdrawal".to_string(),
+                lease_withdrawal: CleanupEvidence::Pending,
+                candidate_cleanup: CleanupEvidence::Pending,
+                topology_reconciliation: CleanupEvidence::Pending,
+                source_cleanup: CleanupEvidence::Pending,
+            });
+            replace_transaction(&cont_lease.world.state_store, &stored, &next)?;
+            std::fs::write(&cont_lease.world.engine.options.topology_store, b"corrupt part A3b")?;
+            let snap = ControlSnapshot::read(&cont_lease.world.state_store)?;
+            assert!(cont_lease.world.engine.rebuild_topology_if_corrupt(&snap)?);
+            let entries = SingleFileMessagePackBackingStore::new(
+                &cont_lease.world.engine.options.topology_store,
+            )
+            .pull_all_read_only_snapshot()?;
+            assert!(
+                !entries.iter().any(|e| {
+                    e.key == cand_key && e.r#type == IdunnProcessWriteLeaseRecord::TYPE
+                }),
+                "Part A3b: Continuity in post_fencing_abort must strip candidate lease even when lease_withdrawal == Pending"
+            );
+
+            // Part C2b: partially undecodable history.cc (valid store with one corrupt
+            // transaction record) fails closed WITHOUT quarantining topology.cc.
+            let history_path = history_store_path(&cont_lease.world.state_store);
+            let bad_env = CultCacheEnvelope {
+                key: "tx-corrupt-partial".to_string(),
+                r#type: DeploymentTransaction::TYPE.to_string(),
+                payload: b"not valid msgpack".to_vec(),
+                stored_at: "2027-01-01T00:00:00Z".to_string(),
+                schema_id: Some(DeploymentTransaction::TYPE.to_string()),
+            };
+            SingleFileMessagePackBackingStore::new(&history_path).push(&bad_env)?;
+            let topo_dir = cont_lease
+                .world
+                .engine
+                .options
+                .topology_store
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let before_quarantines = std::fs::read_dir(&topo_dir)?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .count();
+            std::fs::write(&cont_lease.world.engine.options.topology_store, b"corrupt part C2b")?;
+            let snap_c2b = ControlSnapshot::read(&cont_lease.world.state_store)?;
+            assert!(
+                cont_lease
+                    .world
+                    .engine
+                    .rebuild_topology_if_corrupt(&snap_c2b)
+                    .is_err(),
+                "Part C2b: partially undecodable history.cc must fail closed"
+            );
+            let after_quarantines = std::fs::read_dir(&topo_dir)?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .count();
+            assert_eq!(
+                before_quarantines, after_quarantines,
+                "Part C2b: corrupt history.cc must fail closed BEFORE quarantining topology.cc"
+            );
+            assert_eq!(
+                std::fs::read(&cont_lease.world.engine.options.topology_store)?,
+                b"corrupt part C2b",
+                "Part C2b: topology.cc must stay untouched in place when history.cc fails"
+            );
+            let _ = std::fs::remove_file(&history_path);
+
+            // Part D2: archived stateful FailedAfterFencing Continuity in history.cc
+            // keeps incumbent Expected-only (neither activation nor lease resurrected).
+            let stored_d2 = resident_id(&cont_lease.world, &cand_tx.transaction_id)?;
+            let inc_key_d2 = format!(
+                "{}@{}",
+                stored_d2.value.expected.as_ref().unwrap().target,
+                stored_d2.value.expected.as_ref().unwrap().canonical_sha256()?
+            );
+            let mut next_d2 = stored_d2.value.clone();
+            next_d2.command_kind = CommandKind::Continuity;
+            next_d2.post_fencing_abort = Some(PostFencingAbort {
+                error: "simulated post-fencing continuity failure".to_string(),
+                lease_withdrawal: CleanupEvidence::Complete,
+                candidate_cleanup: CleanupEvidence::Complete,
+                topology_reconciliation: CleanupEvidence::Complete,
+                source_cleanup: CleanupEvidence::Complete,
+            });
+            next_d2.phase = DeploymentPhase::Complete;
+            next_d2.phase_deadline = None;
+            next_d2.completion = Some(TransactionCompletion::FailedAfterFencing {
+                error: "simulated post-fencing continuity failure".to_string(),
+            });
+            replace_transaction(&cont_lease.world.state_store, &stored_d2, &next_d2)?;
+            std::fs::write(&cont_lease.world.engine.options.topology_store, b"corrupt part D2")?;
+            let snap_d2 = ControlSnapshot::read(&cont_lease.world.state_store)?;
+            assert!(cont_lease.world.engine.rebuild_topology_if_corrupt(&snap_d2)?);
+            let entries_d2 = SingleFileMessagePackBackingStore::new(
+                &cont_lease.world.engine.options.topology_store,
+            )
+            .pull_all_read_only_snapshot()?;
+            assert!(
+                !entries_d2.iter().any(|e| {
+                    e.key == inc_key_d2
+                        && (e.r#type == IdunnRuntimeActivationRecord::TYPE
+                            || e.r#type == IdunnProcessWriteLeaseRecord::TYPE)
+                }),
+                "Part D2: archived stateful FailedAfterFencing Continuity must not resurrect activation or lease"
             );
         }
         Ok(())
