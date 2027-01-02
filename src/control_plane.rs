@@ -29323,7 +29323,7 @@ GAMECULT_RUNTIME_PRESENCE_IDENTITY = "/etc/gamecult/service/runtime-presence-ide
                 error: "simulated continuity abort".to_string(),
                 candidate_cleanup: CleanupEvidence::Complete,
                 topology_reconciliation: CleanupEvidence::Complete,
-                source_cleanup: CleanupEvidence::NotNeeded,
+                source_cleanup: CleanupEvidence::Skipped,
             });
             next.phase = DeploymentPhase::Complete;
             next.phase_deadline = None;
